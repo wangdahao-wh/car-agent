@@ -1,0 +1,22 @@
+"""AgentState：主图与 incident 子图共用同一信封。"""
+
+from __future__ import annotations
+
+from typing import Any, TypedDict
+
+
+class AgentState(TypedDict, total=False):
+    session_id: str
+    user_id: str
+    messages: list
+    raw_input: str
+    intent: str
+    rewrite_query: str
+    agree_web: bool # 用户已同意联网检索
+    incident_brief: dict[str, Any] | None # 事件 简报
+    rag_result: dict[str, Any] | None
+    web_result: dict[str, Any] | None
+    safety_verdict: dict[str, Any] | None
+    answer: str
+    sources: list
+    await_web_confirm: bool

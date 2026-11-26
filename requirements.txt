@@ -1,0 +1,8 @@
+langgraph
+langgraph-checkpoint-sqlite
+fastapi
+uvicorn[standard]
+httpx
+ddgs
+python-dotenv
+openai

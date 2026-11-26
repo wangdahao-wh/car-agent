@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>car-agent 车主助手</title>
+<style>
+  :root {
+    --bg: #0f0f12;           /* 主背景 */
+    --bg-sidebar: #141419;   /* 侧栏背景 */
+    --bg-panel: #1a1a21;     /* 消息卡片/输入框背景 */
+    --border: #26262e;       /* 分割线 */
+    --text: #e8e8ec;         /* 主文字 */
+    --text-dim: #9a9aa3;     /* 次要文字 */
+    --accent: #4c8dff;       /* 主色：知识库/发送 */
+    --accent-2: #a78bfa;     /* 网络来源 */
+    --danger: #ff5c5c;       /* 删除/错误 */
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body { height: 100%; }
+
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.7;
+    font-size: 15px;
+  }
+
+  .app { display: flex; height: 100vh; overflow: hidden; }
+
+  /* ---------- 左侧会话栏 ---------- */
+  .sidebar {
+    width: 280px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sidebar-header { padding: 16px 14px 12px; }
+
+  .brand {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    margin-bottom: 12px;
+  }
+
+  .new-chat {
+    width: 100%;
+    padding: 10px 14px;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: filter .15s;
+  }
+  .new-chat:hover { filter: brightness(1.1); }
+
+  .session-list { flex: 1; overflow-y: auto; padding: 4px 8px 16px; }
+
+  .group-label {
+    font-size: 12px;
+    color: var(--text-dim);
+    padding: 14px 8px 6px;
+    letter-spacing: 0.5px;
+  }
+
+  .session-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    color: var(--text-dim);
+    transition: background .12s;
+  }
+  .session-item:hover { background: #1f1f27; }
+  .session-item.active { background: #23232c; color: var(--text); }
+
+  .session-item .title {
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 14px;
+  }
+
+  .session-item .del {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    line-height: 20px;
+    text-align: center;
+    border-radius: 4px;
+    color: var(--text-dim);
+    font-size: 15px;
+    opacity: 0;
+    transition: opacity .12s, background .12s;
+  }
+  .session-item:hover .del { opacity: 1; }
+  .session-item .del:hover { background: #2c2c34; color: var(--danger); }
+
+  .empty-sessions {
+    padding: 24px 12px;
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 13px;
+  }
+
+  /* ---------- 右侧问答栏 ---------- */
+  .chat { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+
+  .chat-header {
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .messages { flex: 1; overflow-y: auto; padding: 24px; }
+
+  .message { max-width: 780px; margin: 0 auto 20px; }
+
+  .message.user { display: flex; justify-content: flex-end; }
+  .message.user .bubble {
+    background: var(--accent);
+    color: #fff;
+    border-radius: 14px 14px 4px 14px;
+    padding: 10px 16px;
+    max-width: 72%;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .message.assistant .bubble {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 14px 14px 14px 4px;
+    padding: 14px 18px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* 极简 markdown 渲染 */
+  .bubble p { margin: 0 0 8px; }
+  .bubble p:last-child { margin-bottom: 0; }
+  .bubble h1, .bubble h2, .bubble h3 { margin: 12px 0 6px; font-size: 16px; }
+  .bubble ul, .bubble ol { margin: 6px 0; padding-left: 20px; }
+  .bubble code {
+    background: #26262e;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 13px;
+  }
+  .bubble pre {
+    background: #111116;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+    margin: 8px 0;
+  }
+  .bubble pre code { background: none; padding: 0; }
+
+  /* 出处 */
+  .sources { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .sources-title { font-size: 12px; color: var(--text-dim); margin-bottom: 6px; }
+  .source {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text-dim);
+    padding: 3px 0;
+  }
+  .source .tag {
+    flex-shrink: 0;
+    font-size: 11px;
+    padding: 1px 8px;
+    border-radius: 4px;
+  }
+  .tag.kb { background: rgba(76, 141, 255, 0.16); color: var(--accent); }
+  .tag.web { background: rgba(167, 139, 250, 0.16); color: var(--accent-2); }
+  .source .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* 等待联网确认条 */
+  .confirm-bar {
+    margin: 0 24px 12px;
+    padding: 12px 16px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent-2);
+    border-radius: 8px;
+    font-size: 14px;
+  }
+  .confirm-bar .q { color: var(--text); margin-bottom: 10px; }
+  .confirm-bar .btns { display: flex; gap: 8px; }
+  .confirm-bar button {
+    padding: 7px 16px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .confirm-bar button.confirm { background: var(--accent-2); border-color: var(--accent-2); color: #fff; }
+
+  /* 输入区 */
+  .composer { padding: 0 24px 20px; }
+
+  .input-row {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px;
+  }
+  .input-row:focus-within { border-color: var(--accent); }
+
+  textarea {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 15px;
+    line-height: 1.6;
+    resize: none;
+    max-height: 160px;
+  }
+  textarea::placeholder { color: var(--text-dim); }
+
+  .send-btn {
+    flex-shrink: 0;
+    padding: 9px 20px;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: filter .15s;
+  }
+  .send-btn:hover:not(:disabled) { filter: brightness(1.1); }
+  .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .hint { padding: 6px 4px 0; font-size: 12px; color: var(--text-dim); }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- 左侧会话栏 -->
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <div class="brand">car-agent</div>
+      <button class="new-chat" id="newChatBtn">开启新会话</button>
+    </div>
+    <div class="session-list" id="sessionList"></div>
+  </aside>
+
+  <!-- 右侧问答栏 -->
+  <main class="chat">
+    <header class="chat-header" id="chatHeader">新会话</header>
+    <div class="messages" id="messages"></div>
+    <div class="confirm-bar" id="confirmBar" style="display:none;">
+      <div class="q" id="confirmText"></div>
+      <div class="btns">
+        <button class="confirm" id="confirmYes">联网搜索</button>
+        <button id="confirmNo">不用</button>
+      </div>
+    </div>
+    <div class="composer">
+      <div class="input-row">
+        <textarea id="input" rows="1" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
+        <button class="send-btn" id="sendBtn">发送</button>
+      </div>
+      <div class="hint">知识库来源与网络来源会分开标注</div>
+    </div>
+  </main>
+
+</div>
+
+<script>
+/* 对接 car-agent API（SDD 6.1-6.5）：
+   GET  /sessions          -> [{id, title, updated_at}] 降序
+   GET  /sessions/{id}     -> {id, title, messages[], await_web_confirm}
+   DELETE /sessions/{id}   -> 204
+   POST /chat              -> {session_id, message, web_confirm}
+       响应 {session_id, answer, sources[{origin,title,url,page,chapter,section}], await_web_confirm}
+*/
+
+const sessionListEl = document.getElementById('sessionList');
+const messagesEl    = document.getElementById('messages');
+const chatHeaderEl  = document.getElementById('chatHeader');
+const inputEl       = document.getElementById('input');
+const sendBtn       = document.getElementById('sendBtn');
+const confirmBar    = document.getElementById('confirmBar');
+const confirmText   = document.getElementById('confirmText');
+const confirmYes    = document.getElementById('confirmYes');
+const confirmNo     = document.getElementById('confirmNo');
+
+// 当前状态：sessionId 为 null 表示尚未创建会话
+let currentSessionId = null;
+let awaitingConfirm  = false;
+
+init();
+
+function init() {
+  loadSessions();
+  document.getElementById('newChatBtn').addEventListener('click', newChat);
+  sendBtn.addEventListener('click', () => sendMessage(null));
+  confirmYes.addEventListener('click', () => sendMessage(true));
+  confirmNo.addEventListener('click', () => sendMessage(false));
+  inputEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(null); }
+  });
+  inputEl.addEventListener('input', autoResize);
+}
+
+/* ---------- 会话列表 ---------- */
+async function loadSessions() {
+  const resp = await fetch('/sessions');
+  const sessions = await resp.json();
+  renderSessionList(sessions);
+}
+
+function groupKey(updatedAt) {
+  const d = new Date(updatedAt);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dayDiff = Math.floor((startOfToday - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  if (dayDiff <= 0) return '今天';
+  if (dayDiff === 1) return '昨天';
+  return '7 天前';
+}
+
+function renderSessionList(sessions) {
+  sessionListEl.innerHTML = '';
+  if (!sessions || !sessions.length) {
+    sessionListEl.innerHTML = '<div class="empty-sessions">暂无会话</div>';
+    return;
+  }
+
+  const groups = { '今天': [], '昨天': [], '7 天前': [] };
+  for (const s of sessions) groups[groupKey(s.updated_at)].push(s);
+
+  for (const label of ['今天', '昨天', '7 天前']) {
+    const items = groups[label];
+    if (!items.length) continue;
+    const labelEl = document.createElement('div');
+    labelEl.className = 'group-label';
+    labelEl.textContent = label;
+    sessionListEl.appendChild(labelEl);
+
+    for (const s of items) {
+      const item = document.createElement('div');
+      item.className = 'session-item' + (s.id === currentSessionId ? ' active' : '');
+      item.dataset.id = s.id;
+
+      const title = document.createElement('span');
+      title.className = 'title';
+      title.textContent = s.title || '新会话';
+
+      const del = document.createElement('span');
+      del.className = 'del';
+      del.textContent = '×';
+      del.title = '删除会话';
+      del.addEventListener('click', e => { e.stopPropagation(); deleteSession(s.id); });
+
+      item.appendChild(title);
+      item.appendChild(del);
+      item.addEventListener('click', () => selectSession(s.id));
+      sessionListEl.appendChild(item);
+    }
+  }
+}
+
+function newChat() {
+  currentSessionId = null;
+  awaitingConfirm = false;
+  chatHeaderEl.textContent = '新会话';
+  messagesEl.innerHTML = '';
+  hideConfirm();
+  renderSessionList(document.querySelectorAll('.session-item').length ? undefined : []);
+  loadSessions();
+  inputEl.focus();
+}
+
+async function selectSession(id) {
+  currentSessionId = id;
+  const resp = await fetch(`/sessions/${id}`);
+  if (!resp.ok) { loadSessions(); return; }
+  const data = await resp.json();
+  chatHeaderEl.textContent = data.title || '会话';
+  renderMessages(data.messages || []);
+  if (data.await_web_confirm) showConfirm();
+  else hideConfirm();
+  renderSessionList(await (await fetch('/sessions')).json());
+}
+
+async function deleteSession(id) {
+  await fetch(`/sessions/${id}`, { method: 'DELETE' });
+  if (currentSessionId === id) newChat();
+  else loadSessions();
+}
+
+/* ---------- 消息渲染 ---------- */
+function renderMessages(messages) {
+  messagesEl.innerHTML = '';
+  for (const m of messages) {
+    // 兼容 checkpoint 序列化的多种字段名
+    const text = m.content || m.answer || m.text || '';
+    const role = (m.role || m.type || '').toLowerCase();
+    if (role.includes('user') || role.includes('human')) {
+      appendUserMessage(text);
+    } else {
+      appendAssistantMessage(text, m.sources || []);
+    }
+  }
+}
+
+function appendUserMessage(text) {
+  const wrap = document.createElement('div');
+  wrap.className = 'message user';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = text;
+  wrap.appendChild(bubble);
+  messagesEl.appendChild(wrap);
+  scrollBottom();
+}
+
+function appendAssistantMessage(answer, sources) {
+  const wrap = document.createElement('div');
+  wrap.className = 'message assistant';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.innerHTML = renderMarkdown(answer);
+  wrap.appendChild(bubble);
+
+  if (sources && sources.length) {
+    const box = document.createElement('div');
+    box.className = 'sources';
+    box.innerHTML = '<div class="sources-title">来源</div>' + sources.map(renderSource).join('');
+    bubble.appendChild(box);
+  }
+  messagesEl.appendChild(wrap);
+  scrollBottom();
+}
+
+function renderSource(s) {
+  const origin = s.origin === 'web' ? 'web' : 'kb';
+  const tag = origin === 'web' ? '网络' : '知识库';
+  const meta = [s.chapter, s.section].filter(Boolean).join(' > ')
+    || s.title
+    || (s.page ? `第 ${s.page} 页` : '');
+  return `<div class="source">
+            <span class="tag ${origin}">${tag}</span>
+            <span class="meta">${escapeHtml(meta)}</span>
+          </div>`;
+}
+
+/* ---------- 联网确认条 ---------- */
+function showConfirm() {
+  awaitingConfirm = true;
+  confirmText.textContent = '知识库未覆盖该问题。是否联网搜索补齐？';
+  confirmBar.style.display = 'block';
+}
+
+function hideConfirm() {
+  awaitingConfirm = false;
+  confirmBar.style.display = 'none';
+}
+
+/* ---------- 发送 ---------- */
+async function sendMessage(webConfirm) {
+  const message = inputEl.value.trim();
+  // 确认联网时 message 可空；正常提问时必填
+  if (webConfirm === null && !message) return;
+
+  sendBtn.disabled = true;
+  hideConfirm();
+
+  if (webConfirm === null) {
+    appendUserMessage(message);
+    inputEl.value = '';
+    autoResize();
+  }
+
+  try {
+    const body = { session_id: currentSessionId, message: webConfirm === null ? message : '', web_confirm: webConfirm };
+    const resp = await fetch('/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+
+    currentSessionId = data.session_id;
+    chatHeaderEl.textContent = data.title || chatHeaderEl.textContent;
+    appendAssistantMessage(data.answer || '', data.sources || []);
+
+    if (data.await_web_confirm) showConfirm();
+    loadSessions();
+  } catch (e) {
+    appendAssistantMessage(`请求失败：${e.message}`, []);
+  } finally {
+    sendBtn.disabled = false;
+    inputEl.focus();
+  }
+}
+
+/* ---------- 工具 ---------- */
+function autoResize() {
+  inputEl.style.height = 'auto';
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 160) + 'px';
+}
+
+function scrollBottom() {
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[c]);
+}
+
+// 极简 markdown：只处理加粗、标题、无序列表、代码块，其余按纯文本
+function renderMarkdown(src) {
+  const lines = escapeHtml(src || '').split('\n');
+  let html = '';
+  let inCode = false;
+  let inList = false;
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      if (inCode) { html += '</code></pre>'; inCode = false; }
+      else { html += '<pre><code>'; inCode = true; }
+      continue;
+    }
+    if (inCode) { html += line + '\n'; continue; }
+
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (inList) { html += '</ul>'; inList = false; }
+      continue;
+    }
+
+    if (/^#{1,3}\s/.test(trimmed)) {
+      if (inList) { html += '</ul>'; inList = false; }
+      const level = trimmed.match(/^#+/)[0].length;
+      html += `<h${level}>${inline(trimmed.replace(/^#+\s*/, ''))}</h${level}>`;
+    } else if (/^[-*]\s/.test(trimmed)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${inline(trimmed.replace(/^[-*]\s*/, ''))}</li>`;
+    } else {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<p>${inline(trimmed)}</p>`;
+    }
+  }
+  if (inCode) html += '</code></pre>';
+  if (inList) html += '</ul>';
+  return html;
+}
+
+function inline(s) {
+  // 加粗 **x**
+  return s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+          .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+</script>
+</body>
+</html>
