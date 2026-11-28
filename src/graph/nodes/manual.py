@@ -19,8 +19,8 @@ from src.graph.state import AgentState
 from src.llm import chat_completion
 
 
-def _resolve_coref(text: str, history: list) -> str: # resolve 解析
-    """用 LLM 消解指代（「那个」「它」→具体对象），输出自包含问题。"""
+async def _resolve_coref(text: str, history: list) -> str:
+    """用 LLM 消解指代，输出自包含问题。"""
     hist = "\n".join(
         f"{m.get('role')}: {m.get('content')}" for m in history[-6:] if isinstance(m, dict)
     )
@@ -32,23 +32,24 @@ def _resolve_coref(text: str, history: list) -> str: # resolve 解析
 当前输入：{text}
 
 只输出改写后的问题。"""
-    return chat_completion([{"role": "user", "content": prompt}], temperature=0).strip()
+    answer = await chat_completion([{"role": "user", "content": prompt}], temperature=0)
+    return answer.strip()
 
 
-def rewrite(state: AgentState) -> dict:
+async def rewrite(state: AgentState) -> dict:
     """消解指代，输出自包含问题。"""
     text = (state.get("raw_input") or "").strip()
     history = state.get("messages") or []
-    resolved = _resolve_coref(text, history) if history else text
+    resolved = await _resolve_coref(text, history) if history else text # 解析核心
     return {"rewrite_query": resolved}
 
 
-def rag_tool(state: AgentState) -> dict:
+async def rag_tool(state: AgentState) -> dict:
     """调 car-rag，只写 rag_result。"""
     from src.tools import rag_client
 
     question = (state.get("rewrite_query") or state.get("raw_input") or "")[:200]
-    result = rag_client.ask(question)
+    result = await rag_client.ask(question, state["run_id"])
     return {"rag_result": result}
 
 
@@ -101,12 +102,12 @@ def await_confirm(state: AgentState) -> dict:
     return {"agree_web": bool(agree), "await_web_confirm": False}
 
 
-def web_tool(state: AgentState) -> dict:
+async def web_tool(state: AgentState) -> dict:
     """直接用消解后的完整问题联网搜。"""
     from src.tools import web_search
 
     query = state.get("rewrite_query") or state.get("raw_input") or ""
-    result = web_search.search(query)
+    result = await web_search.search(query)
     return {"web_result": result}
 
 
@@ -124,7 +125,7 @@ def _web_sources(web: dict[str, Any]) -> list[dict]:
     ]
 
 
-def compose_mixed(state: AgentState) -> dict:
+async def compose_mixed(state: AgentState) -> dict:
     """合并库内 + 网络：LLM 生成，网络单独成段。"""
     rag = state.get("rag_result") or empty_rag_result()
     web = state.get("web_result") or empty_web_result()
@@ -144,7 +145,9 @@ def compose_mixed(state: AgentState) -> dict:
 【网络检索】
 {web_items or '（无）'}"""
 
-    answer = chat_completion([{"role": "user", "content": prompt}], temperature=0.3).strip()
+    answer = (
+        await chat_completion([{"role": "user", "content": prompt}], temperature=0.3)
+    ).strip()
     return {
         "answer": answer,
         "sources": _kb_sources(rag) + _web_sources(web),

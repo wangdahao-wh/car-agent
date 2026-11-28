@@ -259,6 +259,27 @@
   .send-btn:hover:not(:disabled) { filter: brightness(1.1); }
   .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
+  .stop-btn {
+    flex-shrink: 0;
+    padding: 9px 16px;
+    background: transparent;
+    color: var(--danger);
+    border: 1px solid var(--danger);
+    border-radius: 8px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .stop-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .run-notice {
+    max-width: 780px;
+    margin: 0 auto 16px;
+    color: var(--text-dim);
+    font-size: 13px;
+    text-align: center;
+  }
+  .run-notice.error { color: var(--danger); }
+
   .hint { padding: 6px 4px 0; font-size: 12px; color: var(--text-dim); }
 </style>
 </head>
@@ -288,6 +309,7 @@
     <div class="composer">
       <div class="input-row">
         <textarea id="input" rows="1" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
+        <button class="stop-btn" id="stopBtn" style="display:none;">停止</button>
         <button class="send-btn" id="sendBtn">发送</button>
       </div>
       <div class="hint">知识库来源与网络来源会分开标注</div>
@@ -297,27 +319,25 @@
 </div>
 
 <script>
-/* 对接 car-agent API（SDD 6.1-6.5）：
-   GET  /sessions          -> [{id, title, updated_at}] 降序
-   GET  /sessions/{id}     -> {id, title, messages[], await_web_confirm}
-   DELETE /sessions/{id}   -> 204
-   POST /chat              -> {session_id, message, web_confirm}
-       响应 {session_id, answer, sources[{origin,title,url,page,chapter,section}], await_web_confirm}
-*/
+/* 普通提问与 HITL 续跑共用 run_id；停止以后端收口结果为准。 */
 
 const sessionListEl = document.getElementById('sessionList');
 const messagesEl    = document.getElementById('messages');
 const chatHeaderEl  = document.getElementById('chatHeader');
 const inputEl       = document.getElementById('input');
 const sendBtn       = document.getElementById('sendBtn');
+const stopBtn       = document.getElementById('stopBtn');
 const confirmBar    = document.getElementById('confirmBar');
 const confirmText   = document.getElementById('confirmText');
 const confirmYes    = document.getElementById('confirmYes');
 const confirmNo     = document.getElementById('confirmNo');
 
-// 当前状态：sessionId 为 null 表示尚未创建会话
-let currentSessionId = null;
-let awaitingConfirm  = false;
+// 新会话在首次发送前生成 session_id，每次新提问生成新的 run_id
+let currentSessionId = crypto.randomUUID();
+let currentRunId = null;
+let currentRunStatus = 'idle';
+let chatAbortController = null;
+let pollTimer = null;
 
 init();
 
@@ -325,12 +345,14 @@ function init() {
   loadSessions();
   document.getElementById('newChatBtn').addEventListener('click', newChat);
   sendBtn.addEventListener('click', () => sendMessage(null));
+  stopBtn.addEventListener('click', stopCurrentRun);
   confirmYes.addEventListener('click', () => sendMessage(true));
   confirmNo.addEventListener('click', () => sendMessage(false));
   inputEl.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(null); }
   });
   inputEl.addEventListener('input', autoResize);
+  updateControls();
 }
 
 /* ---------- 会话列表 ---------- */
@@ -392,32 +414,58 @@ function renderSessionList(sessions) {
 }
 
 function newChat() {
-  currentSessionId = null;
-  awaitingConfirm = false;
+  clearPolling();
+  if (chatAbortController) chatAbortController.abort();
+  currentSessionId = crypto.randomUUID();
+  currentRunId = null;
+  currentRunStatus = 'idle';
   chatHeaderEl.textContent = '新会话';
   messagesEl.innerHTML = '';
-  hideConfirm();
-  renderSessionList(document.querySelectorAll('.session-item').length ? undefined : []);
+  updateControls();
   loadSessions();
   inputEl.focus();
 }
 
 async function selectSession(id) {
+  clearPolling();
+  if (chatAbortController) chatAbortController.abort();
   currentSessionId = id;
-  const resp = await fetch(`/sessions/${id}`);
-  if (!resp.ok) { loadSessions(); return; }
-  const data = await resp.json();
-  chatHeaderEl.textContent = data.title || '会话';
-  renderMessages(data.messages || []);
-  if (data.await_web_confirm) showConfirm();
-  else hideConfirm();
-  renderSessionList(await (await fetch('/sessions')).json());
+  currentRunId = null;
+  currentRunStatus = 'idle';
+  messagesEl.innerHTML = '';
+  updateControls();
+
+  try {
+    await refreshSession(id);
+    if (currentSessionId === id) loadSessions();
+  } catch (e) {
+    if (currentSessionId !== id) return;
+    if (e.status === 404) newChat();
+    else appendNotice(`会话加载失败：${e.message}`, true);
+  }
 }
 
 async function deleteSession(id) {
-  await fetch(`/sessions/${id}`, { method: 'DELETE' });
-  if (currentSessionId === id) newChat();
-  else loadSessions();
+  const deletingCurrent = currentSessionId === id;
+  const request = fetch(`/sessions/${id}`, { method: 'DELETE' });
+  if (deletingCurrent) {
+    clearPolling();
+    currentRunStatus = 'stopping';
+    updateControls();
+    if (chatAbortController) chatAbortController.abort();
+  }
+
+  try {
+    const resp = await request;
+    if (!resp.ok) throw await responseError(resp);
+    if (deletingCurrent && currentSessionId === id) newChat();
+    else loadSessions();
+  } catch (e) {
+    if (deletingCurrent && currentSessionId === id) {
+      await selectSession(id);
+      appendNotice(`删除失败：${e.message}`, true);
+    }
+  }
 }
 
 /* ---------- 消息渲染 ---------- */
@@ -433,6 +481,7 @@ function renderMessages(messages) {
       appendAssistantMessage(text, m.sources || []);
     }
   }
+  if (currentRunStatus === 'stopped') appendNotice('已停止');
 }
 
 function appendUserMessage(text) {
@@ -464,6 +513,14 @@ function appendAssistantMessage(answer, sources) {
   scrollBottom();
 }
 
+function appendNotice(text, isError = false) {
+  const notice = document.createElement('div');
+  notice.className = 'run-notice' + (isError ? ' error' : '');
+  notice.textContent = text;
+  messagesEl.appendChild(notice);
+  scrollBottom();
+}
+
 function renderSource(s) {
   const origin = s.origin === 'web' ? 'web' : 'kb';
   const tag = origin === 'web' ? '网络' : '知识库';
@@ -476,26 +533,90 @@ function renderSource(s) {
           </div>`;
 }
 
-/* ---------- 联网确认条 ---------- */
-function showConfirm() {
-  awaitingConfirm = true;
+/* ---------- 运行状态与刷新恢复 ---------- */
+function isCurrent(sessionId, runId = null) {
+  return currentSessionId === sessionId && (runId === null || currentRunId === runId);
+}
+
+function updateControls() {
+  const active = ['running', 'stopping', 'awaiting_web_confirm'].includes(currentRunStatus);
+  const stopping = currentRunStatus === 'stopping';
+  const awaiting = currentRunStatus === 'awaiting_web_confirm';
+
+  sendBtn.disabled = active;
+  stopBtn.style.display = active ? 'block' : 'none';
+  stopBtn.disabled = stopping;
+  stopBtn.textContent = stopping ? '停止中' : (awaiting ? '停止本轮' : '停止');
+  confirmBar.style.display = awaiting ? 'block' : 'none';
   confirmText.textContent = '知识库未覆盖该问题。是否联网搜索补齐？';
-  confirmBar.style.display = 'block';
+  confirmYes.disabled = !awaiting;
+  confirmNo.disabled = !awaiting;
 }
 
-function hideConfirm() {
-  awaitingConfirm = false;
-  confirmBar.style.display = 'none';
+function clearPolling() {
+  if (pollTimer !== null) clearTimeout(pollTimer);
+  pollTimer = null;
 }
 
-/* ---------- 发送 ---------- */
+function applySessionData(data) {
+  chatHeaderEl.textContent = data.title || '会话';
+  currentRunId = data.run_id || null;
+  currentRunStatus = data.run_status || 'idle';
+  renderMessages(data.messages || []);
+  updateControls();
+  schedulePolling();
+}
+
+async function refreshSession(sessionId, runId = null) {
+  const resp = await fetch(`/sessions/${sessionId}`);
+  if (!resp.ok) throw await responseError(resp);
+  const data = await resp.json();
+  if (!isCurrent(sessionId, runId)) return null;
+  applySessionData(data);
+  return data;
+}
+
+function schedulePolling() {
+  clearPolling();
+  if (!['running', 'stopping'].includes(currentRunStatus) || !currentRunId) return;
+
+  const sessionId = currentSessionId;
+  const runId = currentRunId;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    try {
+      await refreshSession(sessionId, runId);
+    } catch (e) {
+      if (isCurrent(sessionId, runId)) schedulePolling();
+    }
+  }, 1000);
+}
+
+async function responseError(resp) {
+  let detail = `HTTP ${resp.status}`;
+  try {
+    const data = await resp.json();
+    if (data.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+  } catch (e) {}
+  const error = new Error(detail);
+  error.status = resp.status;
+  return error;
+}
+
+/* ---------- 发送与停止 ---------- */
 async function sendMessage(webConfirm) {
   const message = inputEl.value.trim();
-  // 确认联网时 message 可空；正常提问时必填
-  if (webConfirm === null && !message) return;
+  if (webConfirm === null) {
+    if (!message || ['running', 'stopping', 'awaiting_web_confirm'].includes(currentRunStatus)) return;
+  } else if (currentRunStatus !== 'awaiting_web_confirm') return;
 
-  sendBtn.disabled = true;
-  hideConfirm();
+  clearPolling();
+  const sessionId = currentSessionId;
+  const runId = webConfirm === null ? crypto.randomUUID() : currentRunId;
+  currentRunId = runId;
+  currentRunStatus = 'running';
+  messagesEl.querySelectorAll('.run-notice').forEach(el => el.remove());
+  updateControls();
 
   if (webConfirm === null) {
     appendUserMessage(message);
@@ -503,27 +624,89 @@ async function sendMessage(webConfirm) {
     autoResize();
   }
 
+  const controller = new AbortController();
+  chatAbortController = controller;
+
   try {
-    const body = { session_id: currentSessionId, message: webConfirm === null ? message : '', web_confirm: webConfirm };
     const resp = await fetch('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        session_id: sessionId,
+        run_id: runId,
+        message: webConfirm === null ? message : null,
+        web_confirm: webConfirm,
+      }),
+      signal: controller.signal,
     });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    if (!resp.ok) throw await responseError(resp);
     const data = await resp.json();
+    if (!isCurrent(sessionId, runId)) return;
 
-    currentSessionId = data.session_id;
-    chatHeaderEl.textContent = data.title || chatHeaderEl.textContent;
-    appendAssistantMessage(data.answer || '', data.sources || []);
-
-    if (data.await_web_confirm) showConfirm();
-    loadSessions();
+    if (data.status === 'stopped') {
+      await refreshSession(sessionId, runId);
+    } else {
+      currentRunId = data.run_id;
+      currentRunStatus = data.status;
+      chatHeaderEl.textContent = data.title || chatHeaderEl.textContent;
+      appendAssistantMessage(data.answer || '', data.sources || []);
+      updateControls();
+      loadSessions();
+    }
   } catch (e) {
-    appendAssistantMessage(`请求失败：${e.message}`, []);
+    if (e.name === 'AbortError' || !isCurrent(sessionId, runId)) return;
+    try {
+      await refreshSession(sessionId, runId);
+    } catch (refreshError) {}
+    if (isCurrent(sessionId, runId)) appendNotice(`请求失败：${e.message}`, true);
   } finally {
-    sendBtn.disabled = false;
-    inputEl.focus();
+    if (chatAbortController === controller) chatAbortController = null;
+    if (isCurrent(sessionId, runId)) {
+      updateControls();
+      inputEl.focus();
+    }
+  }
+}
+
+async function stopCurrentRun() {
+  if (!currentRunId || !['running', 'awaiting_web_confirm'].includes(currentRunStatus)) return;
+
+  const sessionId = currentSessionId;
+  const runId = currentRunId;
+  const controller = chatAbortController;
+  currentRunStatus = 'stopping';
+  updateControls();
+
+  let data;
+  try {
+    const stopRequest = fetch('/chat/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, run_id: runId }),
+    });
+    if (controller) controller.abort();
+    const resp = await stopRequest;
+    if (!resp.ok) throw await responseError(resp);
+    data = await resp.json();
+  } catch (e) {
+    if (!isCurrent(sessionId, runId)) return;
+    try {
+      await refreshSession(sessionId, runId);
+    } catch (refreshError) {}
+    if (isCurrent(sessionId, runId)) appendNotice(`停止失败：${e.message}`, true);
+    return;
+  }
+
+  if (!isCurrent(sessionId, runId)) return;
+  if (!['stopped', 'completed'].includes(data.status)) {
+    appendNotice(`停止失败：未知状态 ${data.status}`, true);
+    return;
+  }
+
+  try {
+    await refreshSession(sessionId, runId);
+  } catch (e) {
+    if (isCurrent(sessionId, runId)) appendNotice(`会话刷新失败：${e.message}`, true);
   }
 }
 

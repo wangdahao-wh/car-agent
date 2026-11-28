@@ -6,12 +6,12 @@ from src.graph.state import AgentState
 from src.llm import chat_completion
 
 
-def search(state: AgentState) -> dict:
+async def search(state: AgentState) -> dict:
     """直接联网搜索并整理，返回 sources(origin=web)。"""
     from src.tools import web_search
 
     query = (state.get("raw_input") or "").strip()
-    result = web_search.search(query)
+    result = await web_search.search(query)
     items = result.get("items") or []
 
     if not items:
@@ -29,8 +29,8 @@ def search(state: AgentState) -> dict:
 
 【检索结果】
 {snippets}"""
-    answer = chat_completion(
-        [{"role": "user", "content": prompt}], temperature=0.3
+    answer = (
+        await chat_completion([{"role": "user", "content": prompt}], temperature=0.3)
     ).strip()
 
     sources = [

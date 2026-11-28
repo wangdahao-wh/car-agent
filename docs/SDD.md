@@ -4,9 +4,9 @@
 |---|---|
 | 文档类型 | Software Design Description |
 | 系统 | car-agent |
-| 版本 | 1.5 |
-| 状态 | 已定稿（1.5 新增 clarify 节点与探测检索设计，对 SPEC 1.4 FR-CLR） |
-| 依据 | [SPEC.md](./SPEC.md) v1.4 |
+| 版本 | 1.6 |
+| 状态 | 已定稿（1.6 同步本轮任务停止接口、异步运行与 checkpoint 恢复实现） |
+| 依据 | [SPEC.md](./SPEC.md) v1.5 |
 
 本文描述 **怎么做**：进程边界、模块、LangGraph、数据、接口字段、目录。需求编号（FR-*）指向 SPEC，不在此重复验收语句。
 
@@ -108,7 +108,7 @@
 
 ### 3.3 一期过渡（coverage 未就绪）
 
-当前 car-rag：`POST /ask {question}` → `{answer, sources[{page, chapter, section, text}]}`。
+当前 car-rag：普通问答 `POST /ask {question, run_id}` → `{answer, sources[{page, chapter, section, text}]}`；`POST /ask/stop {run_id}` 显式取消本轮。`/ask/stream` 仍保持原 `{question}` 契约。
 `/ask` 内部已按 `route_query` 路由（car-rag `RAGService._retrieve`）：对比题拆成单车型子问题
 各自检索后合并，一次调用即返回两侧证据；但 `sources` 不含 `brand/model`，且 `/ask` 不收 `scope`。
 
@@ -142,6 +142,7 @@
 ```python
 class AgentState(TypedDict):
     session_id: str
+    run_id: str                 # 一轮完整提问标识，HITL 续跑复用
     user_id: str
     messages: list
     raw_input: str
@@ -188,7 +189,8 @@ START → route
 ```
 
 - `thread_id = session_id`
-- Checkpointer：`SqliteSaver` → `data/graph.sqlite`
+- Checkpointer：`AsyncSqliteSaver` → `data/graph.sqlite`
+- 所有业务分支汇聚到无副作用的公共 `finish` 节点，再进入 END；停止恢复通过 `as_node="finish"` 写入确定终止态。
 - 一期：`route` **必须**能输出 `incident`；子图未完工时边临时接到 `manual`，但 `intent` 字段仍记 `incident`，且 **禁止** 对该意图走 HITL 确认框（SPEC 10.1）。二期删除该临时边，改挂 4.4 子图。
 - 一～三期：`route` 枚举不含 `research`；调研话术走 `manual`（SPEC FR-INT-02）。四期才增加该枚举与边。
 - `route` 输出枚举以外的值视为实现错误，不得静默当 chat
@@ -205,7 +207,7 @@ START → route
 | 其余知识问答、追问、对比 | manual | manual |
 | 已 interrupt，消息为确认 | （不 route） | Command.resume |
 
-### 4.3 manual 子图
+### 4.3 manual 子图（一期已完成，clarify 二期）
 
 ```
 rewrite → clarify（二期）──┬─ scope 已定或结果集中 → rag_tool → gate
@@ -313,7 +315,7 @@ rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等，带 s
 
 `sources` 中 kb/web 的 `origin` 仍分开。
 
-#### 4.4.5 一期占位
+#### 4.4.5 一期占位【一期已完成】
 
 `src/graph/nodes/incident.py` 一期即提交模块骨架：导出 `build_incident_subgraph()`。主图 `incident` 边一期指向该函数的 **passthrough**（转 rewrite→rag→compose_kb，且 `await_web_confirm` 强制 false）。二期替换为完整 4.4.2，不改 API。
 
@@ -451,6 +453,17 @@ rewrite → rag → gate_research
 | deep_agents | rewrite_query, scope, rag_result（只读） | web_result / research_result | 仅四期 research |
 | compose_research | rag_result + 调研输出 | answer, sources | 库/网分段 |
 
+### 4.7 本轮运行与停止【已实现】
+
+详细契约见 [stop-task-design.md](./stop-task-design.md)，实现要点：
+
+- `api/run_manager.py` 以 session 为粒度保存当前或最近一次 `RunRecord`，状态为 running、stopping、awaiting_web_confirm、completed、stopped、failed。
+- 每轮由独立 asyncio.Task 覆盖 `graph.ainvoke`、HITL 续跑、assistant 落库和响应构造；`/chat` 通过 shield 等待，浏览器断连不等于停止。
+- stop 只 cancel 一次，并等待 worker 将 stopped baseline 通过 `as_node="finish"` 写入 checkpoint；只有 next 和 interrupt 均为空才返回 stopped。
+- LLM、RAG HTTP 和全部 IO 节点异步化；car-rag 检索与 ddgs 通过有界 to_thread 执行，迟到结果不写 checkpoint。
+- `/chat`、`/chat/stop`、GET session 共用 session 级恢复临界区；可重建 HITL 记录，或将进程异常遗留的 pending checkpoint 恢复为 stopped。
+- 删除会话和服务关闭均先等待活跃 worker 收口；运行注册表为单进程内存状态，不引入独立任务数据库。
+
 ---
 
 ## 5. 数据设计
@@ -490,7 +503,8 @@ Base URL：`http://127.0.0.1:8081`
 
 ```json
 {
-  "session_id": "string | null",
+  "session_id": "string",
+  "run_id": "string",
   "message": "string | null",
   "web_confirm": "boolean | null"
 }
@@ -498,9 +512,9 @@ Base URL：`http://127.0.0.1:8081`
 
 规则：
 
-- `session_id` 空 → 创建会话，title 取 message 截断。
-- 正常提问：`message` 必填，`web_confirm` 空。
-- 确认联网：同一 `session_id`，`web_confirm` 必填，`message` 可空；内部 `Command.resume`。
+- `session_id`、`run_id` 均为前端生成的必填 UUID；新会话首问也先确定 session_id。
+- 正常提问：`message` 必填，`web_confirm` 空；每次使用新 run_id。
+- 确认联网：复用暂停时的 `session_id/run_id`，`web_confirm` 必填，`message` 可空；内部 `Command.resume`。
 - 非等待确认时传 `web_confirm` → 400。
 - 等待车型澄清（二期）：`await_clarify=true` 时 `message` 即车型选择（如「领克03」），
   内部 `Command.resume` 回 clarify 写入 scope 后续原流程，不重新 route（FR-CLR-03）；
@@ -511,6 +525,9 @@ Base URL：`http://127.0.0.1:8081`
 ```json
 {
   "session_id": "string",
+  "run_id": "string",
+  "status": "completed | awaiting_web_confirm | stopped",
+  "title": "string",
   "intent": "string",
   "answer": "string",
   "sources": [
@@ -528,20 +545,27 @@ Base URL：`http://127.0.0.1:8081`
 }
 ```
 
-### 6.2 GET /sessions
+### 6.2 POST /chat/stop
+
+请求：`{session_id, run_id}`。running/stopping 时等待 worker 取消和 checkpoint 恢复；awaiting_web_confirm 时直接清除 interrupt；重复停止不重复 cancel。
+
+成功响应：`{session_id, run_id, status: "stopped | completed"}`。run_id 不匹配返回 409，未找到运行记录返回 404，清理失败返回错误且不得伪报 stopped。
+
+### 6.3 GET /sessions
 
 `[{id, title, updated_at}]`，按 updated_at 降序。
 
-### 6.3 GET /sessions/{id}
+### 6.4 GET /sessions/{id}
 
-`{id, title, scope, messages[], await_web_confirm, pending_web}`  
-`messages` 从 checkpoint 读。不存在 404。
+`{id, title, messages[], run_id, run_status, await_web_confirm}`
 
-### 6.4 DELETE /sessions/{id}
+`messages` 和真实 interrupt 从 checkpoint 读取；run_status 还包含 running/stopping/completed/stopped/failed/idle。不存在 404。
 
-204。不存在 404。
+### 6.5 DELETE /sessions/{id}
 
-### 6.5 GET /health
+204。不存在 404。运行中先停止并等待收口，再调用 `adelete_thread` 和删除 sessions 元数据；删除期间禁止同 session 新 run。
+
+### 6.6 GET /health
 
 `{status: "ok", rag: "ok"|"down"}`。rag 探活失败不阻止 agent 进程启动，但 /chat 在 rag 不可用且需要检索时返回 503。
 
@@ -592,7 +616,10 @@ incident 角色提示一期即提交（节点函数同期落地，不得合并�
 
 - 左：会话列表，新建/删除/切换。
 - 右：消息列表；kb / web 出处样式不同。
-- `await_web_confirm`：固定确认条，按钮调用 `/chat` 且 `web_confirm` true/false。
+- `await_web_confirm`：固定确认条，按钮调用 `/chat` 且 `web_confirm` true/false，复用原 run_id。
+- 前端生成 session_id/run_id，维护 currentRunStatus 与 AbortController；停止以后端 `/chat/stop` 结果为准，成功后重新加载 checkpoint 消息。
+- 刷新后仅对 running/stopping run 轮询 GET session；awaiting_web_confirm 恢复确认条，stopped 显示轻量提示。
+- 切换会话不隐式停止其他会话任务；旧响应必须经 session_id/run_id 隔离。
 - 不引入独立前端工程。
 
 ---
@@ -605,6 +632,7 @@ car-agent/
   docs/SDD.md
   src/
     api/main.py
+    api/run_manager.py          # 运行记录、worker、停止与恢复
     graph/state.py
     graph/contracts.py         # incident / rag / web / verdict 信封
     graph/safety.py            # reconcile_verdict，对账必须走这里
@@ -632,7 +660,7 @@ car-agent/
   .env.example
 ```
 
-依赖：`langgraph`、`langgraph-checkpoint-sqlite`、OpenAI 兼容客户端、`fastapi`、`uvicorn`、`httpx`、`ddgs`。
+依赖：`langgraph`、`langgraph-checkpoint-sqlite`、`aiosqlite`、OpenAI 异步兼容客户端、`fastapi`、`uvicorn`、`httpx`、`ddgs`。
 
 环境变量：
 
@@ -651,12 +679,12 @@ car-agent/
 
 ## 10. 实现分期（对 SPEC 第 10 节）
 
-### 10.1 第一期交付物
+### 10.1 第一期交付物【一期已完成】
 
 - 主图 + manual HITL + search 直连。
 - `route` 输出含 `incident`；`incident.py` 骨架与 passthrough（不 HITL）。
-- sessions + SqliteSaver。
-- rag_client 过渡 coverage。
+- sessions + AsyncSqliteSaver。
+- rag_client 过渡 coverage。（注：一期实际以「sources 是否为空」判定 HITL；scope/coverage 已删除）
 - DuckDuckGo。
 - 静态前端。
 - 无默认车型（FR-MEM-02）：scope 空时全库检索作答（FR-CLR-06），二期起由 clarify 接管。
@@ -705,7 +733,7 @@ car-agent/
 | 项 | 处理 |
 |---|---|
 | 主体抽取错误导致该搜没搜 | 过渡期可接受；coverage 落地后消除 |
-| interrupt 后用户发新问题而非确认 | 若 `await_web_confirm` 且 message 非空且 web_confirm 空：视为新问题，取消本次 pending（清空 pending_web），按新 message 重新 route |
+| interrupt 后用户发新问题而非确认 | awaiting_web_confirm 时返回 HTTP 409；用户须先选择是否联网或停止本轮，不自动取消旧 run |
 | car-rag 超时 | /chat 503，不降级为自动联网 |
 | 搜索质量差 | 不保证正确，只保证标注（SPEC A-04） |
 | 裁决被模型改松 | 等级比较写在代码里，LLM 只抽取手册线索 |

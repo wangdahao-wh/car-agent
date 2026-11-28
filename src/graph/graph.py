@@ -27,6 +27,11 @@ def _dispatch(state: AgentState) -> str:
     return _DISPATCH[assert_intent(state.get("intent") or "")]
 
 
+def finish(state: AgentState) -> dict:
+    """公共终止边界，不修改状态。"""
+    return {}
+
+
 def build_graph(checkpointer=None):
     g = StateGraph(AgentState)
     g.add_node("route", route)
@@ -35,6 +40,7 @@ def build_graph(checkpointer=None):
     g.add_node("chat", chat)
     g.add_node("search", search)
     g.add_node("session", session)
+    g.add_node("finish", finish)
     g.add_edge(START, "route")
     g.add_conditional_edges(
         "route",
@@ -47,9 +53,10 @@ def build_graph(checkpointer=None):
             "session": "session",
         },
     )
-    g.add_edge("incident", END)
-    g.add_edge("manual", END)
-    g.add_edge("chat", END)
-    g.add_edge("search", END)
-    g.add_edge("session", END)
+    g.add_edge("incident", "finish")
+    g.add_edge("manual", "finish")
+    g.add_edge("chat", "finish")
+    g.add_edge("search", "finish")
+    g.add_edge("session", "finish")
+    g.add_edge("finish", END)
     return g.compile(checkpointer=checkpointer)

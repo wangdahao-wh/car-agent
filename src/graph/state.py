@@ -7,6 +7,7 @@ from typing import Any, TypedDict
 
 class AgentState(TypedDict, total=False):
     session_id: str
+    run_id: str
     user_id: str
     messages: list
     raw_input: str

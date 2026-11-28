@@ -75,12 +75,12 @@ def rewrite_incident(state: AgentState) -> dict:
     }
 
 
-def rag_expert(state: AgentState) -> dict:
+async def rag_expert(state: AgentState) -> dict:
     """只信知识库，只写 rag_result。"""
     question = (state.get("rewrite_query") or _text(state))[:200]
     from src.tools import rag_client
 
-    result = rag_client.ask(question)
+    result = await rag_client.ask(question, state["run_id"])
     return {"rag_result": result}
 
 
@@ -96,14 +96,14 @@ def _scout_query(brief: dict[str, Any]) -> str:
     return " ".join(str(b) for b in bits if b)
 
 
-def web_scout(state: AgentState) -> dict:
+async def web_scout(state: AgentState) -> dict:
     """只搜当前症状，只写 web_result。失败也交合法信封。"""
     brief = state.get("incident_brief") or {}
     query = _scout_query(brief)
     try:
         from src.tools import web_search
 
-        result = web_search.search(query)
+        result = await web_search.search(query)
     except Exception as exc:
         result = empty_web_result(query=query, error=str(exc))
     if "query" not in result:
@@ -187,7 +187,7 @@ def _describe_brief(brief: dict[str, Any]) -> str:
     return "；".join(parts)
 
 
-def _compose_advice_with_llm(
+async def _compose_advice_with_llm(
     brief: dict[str, Any], rag: dict[str, Any], web: dict[str, Any], level: str
 ) -> tuple[str, str]:
     """LLM 基于 rag/web 证据生成「现在怎么做」与「建议追问」。
@@ -213,11 +213,11 @@ def _compose_advice_with_llm(
 "now" 要清晰具体、严格符合安全约束，可结合证据说明原因；
 "followups" 是 1-2 句追问，帮助进一步确认灯色、闪烁、伴随症状等。"""
 
-    data = chat_completion_json(prompt)
+    data = await chat_completion_json(prompt)
     return data["now"].strip(), data["followups"].strip()
 
 
-def compose_incident(state: AgentState) -> dict:
+async def compose_incident(state: AgentState) -> dict:
     """对用户唯一出口：四段顺序固定。不自己算 level。"""
     brief = state.get("incident_brief") or {}
     rag = state.get("rag_result") or empty_rag_result()
@@ -226,7 +226,7 @@ def compose_incident(state: AgentState) -> dict:
     if not verdict:
         raise RuntimeError("compose_incident 缺少 safety_verdict")
     level = verdict["level"]
-    now, followups = _compose_advice_with_llm(brief, rag, web, level)
+    now, followups = await _compose_advice_with_llm(brief, rag, web, level)
     answer = "\n\n".join(
         [
             f"【现在怎么做】\n{now}",
@@ -264,7 +264,7 @@ def compose_incident(state: AgentState) -> dict:
         "await_web_confirm": False,
     }
 
-
+# 撰写 知识库 透传
 def compose_kb_passthrough(state: AgentState) -> dict:
     """一期占位：只用库内作答，强制不 HITL。不输出安全四段。"""
     rag = state.get("rag_result") or empty_rag_result()
