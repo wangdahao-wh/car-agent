@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.graph.router import vehicle_label
 from src.graph.state import AgentState
 from src.llm import chat_completion
 
@@ -11,7 +12,13 @@ async def search(state: AgentState) -> dict:
     from src.tools import web_search
 
     query = (state.get("raw_input") or "").strip()
-    result = await web_search.search(query)
+    vehicle = state.get("effective_vehicle")
+    search_query = (
+        f"{vehicle_label(vehicle)} {query}"
+        if vehicle and not state.get("explicit_vehicle")
+        else query
+    )
+    result = await web_search.search(search_query)
     items = result.get("items") or []
 
     if not items:

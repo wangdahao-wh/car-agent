@@ -4,9 +4,9 @@
 |---|---|
 | 文档类型 | Software Design Description |
 | 系统 | car-agent |
-| 版本 | 1.6 |
-| 状态 | 已定稿（1.6 同步本轮任务停止接口、异步运行与 checkpoint 恢复实现） |
-| 依据 | [SPEC.md](./SPEC.md) v1.5 |
+| 版本 | 1.12 |
+| 状态 | 已定稿（1.12 库外车型由 LLM 提取，只影响本轮不写记忆） |
+| 依据 | [SPEC.md](./SPEC.md) v1.9 |
 
 本文描述 **怎么做**：进程边界、模块、LangGraph、数据、接口字段、目录。需求编号（FR-*）指向 SPEC，不在此重复验收语句。
 
@@ -15,7 +15,7 @@
 ## 1. 设计目标与原则
 
 1. 编排与检索分离：LangGraph 在 car-agent；向量检索在 car-rag。
-2. 库内拆分不在 Agent 做第二遍。对比整句交给 `/ask`（RAG 内部已拆单车型子问题；命中/缺失判定需 coverage，一期过渡见 3.3）。
+2. 库内拆分不在 Agent 做第二遍。对比整句交给 `/ask`，RAG 内部分组检索并返回主体级 coverage。
 3. 联网只发生在 Agent，且默认 HITL（SPEC FR-QA-04/08）。
 4. 状态字段隔离：RAG / Web / 安全裁决互不覆盖。
 5. 多 Agent 只服务异常处置：四角色目标冲突（忠实手册 / 覆盖时效 / 偏安全），因此用子图并行 + 对账，而不是一张 prompt。
@@ -39,7 +39,7 @@
                                              |  checkpointer    |
                                              +--+-----------+---+
                                                 |           |
-                                   HTTP /ask    |           | DuckDuckGo
+                                   HTTP /ask    |           | Tavily
                                                 v           v
                                           car-rag:8000   web_search
 ```
@@ -61,25 +61,23 @@
 
 ## 3. 与 car-rag 的接口设计
 
-### 3.1 目标请求
+### 3.1 当前请求契约
 
 ```json
 {
   "question": "领克03和BMW M240怎么比",
-  "scope": {
-    "brand": "string|null",
-    "model": "string|null",
-    "year": "string|null",
-    "doc_types": ["manual"]
-  }
+  "run_id": "本轮唯一标识",
+  "vehicle": {"brand": "BMW", "model": "X3", "year": "2024"},
+  "required_doc_types": ["用户手册"]
 }
 ```
 
-- 单车问答：Agent 填 scope（本句或会话记忆）。
-- 对比题：scope 可空，由 RAG 库内拆实体（目标契约）。
-- Agent 不传 collection / 索引名。
+- `POST /ask` 执行检索与生成；`vehicle` 为 null 时由问句路由提取车型，对比题不套单车过滤。
+- `vehicle` 只来自本轮 `effective_vehicle`，不拼进问句；`required_doc_types` 同时约束点查证据和 coverage。
+- `POST /retrieve` 使用 `{question, run_id, top_k=5}`，只检索不生成，并返回完整 `vehicle_options`。
+- 两类请求共用 run 注册表和 `POST /ask/stop {run_id}`；已完成的探测可由同轮 `/ask` 复用 run_id，活跃任务冲突仍返回 409。
 
-### 3.2 目标响应
+### 3.2 当前响应契约
 
 ```json
 {
@@ -90,48 +88,36 @@
       "chapter": "string",
       "section": "string",
       "text": "string",
-      "brand": "lynk",
-      "model": "03",
-      "doc_type": "manual",
+      "brand": "BMW",
+      "model": "X3",
+      "doc_type": "用户手册",
+      "score": 0.82,
       "is_table": false
     }
   ],
   "grounded": true,
   "coverage": {
-    "found": [{"brand": "lynk", "model": "03"}],
-    "missing": [{"brand": "bmw", "model": "m240"}]
+    "found": [{"brand": "领克", "model": "03"}],
+    "missing": [{"brand": "BMW", "model": "M240i"}]
   }
 }
 ```
 
-兼容现有 `page/chapter/section/text`。`coverage.missing` 非空 → 走 HITL。
+`/retrieve` 返回 `{sources, vehicle_options}`，不调用生成模型。
 
-### 3.3 一期过渡（coverage 未就绪）
+### 3.3 coverage 与仅缺失侧联网
 
-当前 car-rag：普通问答 `POST /ask {question, run_id}` → `{answer, sources[{page, chapter, section, text}]}`；`POST /ask/stop {run_id}` 显式取消本轮。`/ask/stream` 仍保持原 `{question}` 契约。
-`/ask` 内部已按 `route_query` 路由（car-rag `RAGService._retrieve`）：对比题拆成单车型子问题
-各自检索后合并，一次调用即返回两侧证据；但 `sources` 不含 `brand/model`，且 `/ask` 不收 `scope`。
+1. RAG 对比拆问后保留 `{query, subject, nodes}` 分组，逐组检查 `required_doc_types`，不能因存在配置表就把用户手册判为 found。
+2. `grounded` 表示是否存在所需类型证据；无显式主体且整问未命中时，coverage 可以为空而 grounded=false。
+3. Agent 的 gate 以 `coverage.missing` 或 `grounded=false` 判定 HITL，并将 missing 原样写入 `pending_web`。
+4. compose_partial 先给库内答案和出处，再列缺失主体；web_tool 去掉原问句中已命中主体，只保留 pending_web 与信息需求。
+5. 同意联网后不重查 rag_result；拒绝联网保留已展示的库内部分。
 
-过渡算法（仅一期，RAG 提供 coverage 后删除）：
+### 3.4 clarify 探测契约
 
-1. `route`/`rewrite` 抽出主体列表 `entities[]`（品牌+车型）。
-2. `len(entities) <= 1`：一次 `/ask`，无 sources 或答案为「无法确定」类 → `missing=[该主体或整问]`。
-3. `len(entities) > 1`：一次 `/ask`（对比题由 RAG 内部拆子问题）。因 `sources` 无 `brand/model`，
-   只能整问级判定：sources 非空 → `found=entities`；无法定位具体缺失侧。
-4. 两侧都 found：compose 做库内对比，不联网。
-5. 有 missing：compose_partial + interrupt；**同意前不做跨源对比合成**。
-
-一期局限（如实记录，coverage 落地后消除）：`grounded = bool(sources)` 恒为真（点查恒返回 top-k），
-对比题无法精确定位缺失侧。缺失侧精确定位依赖二期 coverage 的 `brand/model`。
-
-禁止把过渡逻辑做成长期双路径封装。
-
-### 3.4 二期探测检索接口（clarify 歧义判定用）
-
-- `POST /retrieve  {question, top_k=5}` → `{sources: [{brand, model, page, score, text}, ...]}`，**只检索不生成**。
-- 内核 `RAGService.retrieve_only()` 已在 car-rag 实现，返回 `brand/model/page/chapter/section/score/text`，
-  top_k 由构造时的 reranker.top_n（=5）决定；二期只需在 car-rag `main.py` 挂 `POST /retrieve` 端点，无需新建流程。
-- clarify 节点用它分析无车型词问题的 sources 车型分布与分数，判定是否触发追问（FR-CLR-01/05）。
+- `POST /retrieve` 返回 sources 的 `brand/model/score/text` 和库内完整 `vehicle_options`。
+- `clarify_probe` 只分析分布与分数；`clarify_interrupt` 是独立节点，resume 不会重复探测。
+- 探测和正式问答共用原 run_id，取消任一阶段都通知 car-rag 停止同一 run_id。
 
 ---
 
@@ -147,7 +133,9 @@ class AgentState(TypedDict):
     messages: list
     raw_input: str
     intent: str                 # session | chat | manual | search | incident | research（四期）
-    scope: dict
+    vehicle_memory: dict | None  # 跨轮保存，显式库内单一车型或澄清确认时更新
+    effective_vehicle: dict | None  # 仅本轮；显式车型优先，否则沿用 memory
+    explicit_vehicle: dict | None  # 本轮明确提到的车辆主体，含库外品牌
     rewrite_query: str
     pending_web: list           # [{brand, model}, ...]
     await_clarify: bool         # 仅 clarify：等待用户选择车型（二期）
@@ -170,8 +158,10 @@ class AgentState(TypedDict):
 | web_result | web / web_scout |
 | safety_verdict | safety_judge |
 | await_web_confirm, pending_web | gate / compose_partial |
-| await_clarify, clarify_options | clarify（二期） |
-| scope（车型记忆） | clarify 收到用户选择后写入；route 检测换车语句后更新 |
+| await_clarify, clarify_options | clarify_probe / clarify_incident / clarify_interrupt |
+| vehicle_memory | route 检测显式库内单一车型；clarify_interrupt 收到选择后写入；库外车型不写入 |
+| effective_vehicle | route / rewrite / clarify_probe / clarify_incident / clarify_interrupt |
+| explicit_vehicle | route / rewrite |
 | answer, sources | 各 compose / chat / session |
 
 同意联网后禁止清空或重写已成功的 `rag_result`。
@@ -193,6 +183,7 @@ START → route
 - 所有业务分支汇聚到无副作用的公共 `finish` 节点，再进入 END；停止恢复通过 `as_node="finish"` 写入确定终止态。
 - 一期：`route` **必须**能输出 `incident`；子图未完工时边临时接到 `manual`，但 `intent` 字段仍记 `incident`，且 **禁止** 对该意图走 HITL 确认框（SPEC 10.1）。二期删除该临时边，改挂 4.4 子图。
 - 一～三期：`route` 枚举不含 `research`；调研话术走 `manual`（SPEC FR-INT-02）。四期才增加该枚举与边。
+- `route` 先用精确症状规则识别明确 incident；未命中时由 LLM 结合最近对话判断 session/chat/manual/search/incident，覆盖规则未表达的异常语义。
 - `route` 输出枚举以外的值视为实现错误，不得静默当 chat
 
 意图到边：
@@ -207,32 +198,32 @@ START → route
 | 其余知识问答、追问、对比 | manual | manual |
 | 已 interrupt，消息为确认 | （不 route） | Command.resume |
 
-### 4.3 manual 子图（一期已完成，clarify 二期）
+### 4.3 manual 子图【二期已实现】
 
 ```
-rewrite → clarify（二期）──┬─ scope 已定或结果集中 → rag_tool → gate
-                           │                          ├─ missing 空  → compose_kb → respond
-                           │                          └─ missing 非空 → compose_partial → respond
-                           │                                            └─ interrupt(web_confirm)
-                           │                                                 ├─ false → END
-                           │                                                 └─ true  → web_tool → compose_mixed → respond
-                           └─ 跨车型歧义 → interrupt(clarify)
-                                              └─ resume(车型) → 写 scope → rag_tool（续原流程）
+rewrite → clarify_probe ──┬─ 无歧义/本轮车型已定 → rag_tool → gate
+                          │                       ├─ missing 空且 grounded → compose_kb
+                          │                       └─ missing/未命中 → compose_partial
+                          │                                      → interrupt(web_confirm)
+                          │                                      ├─ false → END
+                          │                                      └─ true → web_tool → compose_mixed
+                          └─ 跨车型歧义 → clarify_interrupt
+                                           └─ resume(车型) → 写记忆和本轮车型 → rag_tool
 ```
 
-#### clarify 节点（二期，FR-CLR）
+#### clarify 节点
 
-判定顺序（纯规则，无 LLM；阈值上线后调参，宁可少问）：
+判定顺序（纯规则，无 LLM；宁可少问）：
 
-1. `scope` 已有车型记忆（route 检测查询含车型词，或会话已确认）→ 直通 rag_tool（FR-CLR-05）。
-2. scope 空 → 调 `POST /retrieve` 探测（top_k=5，只检索不生成，见 3.4）。
-3. sources 集中单一车型（top-1 与 top-5 分数差 ≥ 阈值 `CLARIFY_SCORE_GAP=0.05`）→ 直通（FR-CLR-05）。
-4. 跨 ≥2 车型且分数差 < 阈值，或 top-1 分数 < `CLARIFY_CONF=0.35` → `interrupt(clarify)`：
-   追问内容 = 库内车型清单 `clarify_options`（FR-CLR-02），`await_clarify=True`。
-5. 用户回答（如「领克03」）经 `Command(resume=...)` 回到 clarify：写入 scope 车型记忆，
-   续上原流程走 rag_tool，**不得重新 route**（FR-CLR-03/04）。
+1. 本轮 `effective_vehicle` 已确定，或 rewrite_query 已含车型/品牌词 → 直接 rag。
+2. 否则 `clarify_probe` 调 `/retrieve`（top_k=5，只检索不生成）。
+3. sources 无车型 → 直接 rag，由 coverage/grounded 决定后续 HITL；集中于单一车型 → 仅本轮采用该车型。
+4. 跨 ≥2 车型时，`top1 < 0.35` 或 `top1-top5 < 0.05` → `await_clarify=true`，选项使用 RAG 返回的完整 `vehicle_options`。
+5. 结果有显著领先车型 → 只写本轮 `effective_vehicle`，不写跨轮记忆。
+6. `clarify_interrupt` 发出 `{type:"clarify", clarify_options}`；RunManager 进入 `awaiting_clarify`。
+7. 前端以 `clarify_answer` 和原 run_id 续跑；RunManager 将封闭选项映射为 Vehicle，resume 只回到 interrupt 节点，写 `vehicle_memory` 与 `effective_vehicle`，随后 rag，不重新 route 或 probe。
 
-一期未实现 clarify 时：scope 空直接走 rag_tool 全库检索（FR-CLR-06）。
+停止澄清暂停或其后续跑时，baseline 保留已确认 vehicle_memory，清除 await_clarify、clarify_options、effective_vehicle 等临时态。
 `compose_partial` 正文结构（顺序固定）：
 
 1. 库内已有（含出处）
@@ -265,10 +256,14 @@ rewrite → clarify（二期）──┬─ scope 已定或结果集中 → rag_
 #### 4.4.2 图结构
 
 ```
-rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等，带 scope
+clarify_incident          # 无 effective_vehicle 时确认车型；有车型直接跳过
         │
-        ├─ rag_expert     # Send/fan-out，只调知识库
-        └─ web_scout      # 只调搜索；查询绑定 scope + 症状
+        ├─ clarify_interrupt (awaiting_clarify) → resume 写记忆与本轮车型
+        ▼
+rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等
+        │
+        ├─ rag_expert     # 固定并行边，只调知识库，携带 effective_vehicle
+        └─ web_scout      # 只调搜索；查询绑定同一 effective_vehicle + 症状
                 │
                 ▼
          safety_judge     # 只读 rag_result + web_result
@@ -278,8 +273,9 @@ rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等，带 s
 ```
 
 - 使用 LangGraph 并行边（fan-out/fan-in），两侧同时写入不同 state 键。
-- 不使用 interrupt。
-- 不复用 `gate` / HITL。
+- 不使用联网确认 HITL；仅在无车型时使用 `clarify_interrupt`。
+- 不复用 `gate`。
+- `web_scout` 使用 Tavily（basic 深度），查询仅由 `effective_vehicle`、首句核心症状和「召回 通病」组成，不携带整句追问。
 - `web_scout` 失败：`web_result={items:[], error}`，裁决仍进行，网络补充段写明未检索到。
 - `rag_expert` 无命中：`rag_result.grounded=false`，裁决按 SPEC FR-INC-08。
 
@@ -302,22 +298,22 @@ rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等，带 s
 4. `manual_level == continue` → 默认同；网络召回可收紧为 `check_soon`（或明确「立即停驶」的官方通告则为 `stop_now`）。
 5. `manual_level == unknown` → 至少 `check_soon`；用户已描述烟雾、无法行驶、强烈焦味 → `stop_now`。
 
-禁止：用 LLM 自由输出一个 level 而不经过上述规则。LLM 只负责从手册摘要中抽取 `manual_level` 线索，最终比较在节点代码中完成。
+禁止用 LLM 自由输出 level。当前 manual_level 也由关键词代码提取，最终比较全部在 `safety.py` 完成。
 
 #### 4.4.4 compose_incident 输出
 
 对用户四段，顺序固定：
 
-1. 现在怎么做：由 `level` 映射短指令（停靠安全地点并关闭发动机 / 尽快进站检查 / 可继续关注仪表）。
+1. 现在怎么做：由 `level` 通过确定性模板映射短指令，不调用 LLM。
 2. 手册依据：只引用 `rag_result`。
-3. 网络补充：只引用 `web_result`；空则写「未检索到公开补充」或不展示该段标题下的链接列表，但仍保留结构中的说明句。
-4. 建议追问：灯色、闪烁还是常亮、有无伴随症状。
+3. 网络补充：只引用 `web_result`；空则写「未检索到公开补充」并保留该段。
+4. 建议追问：按 brief 中缺失的灯色、闪烁、部位和伴随症状确定性生成。
 
 `sources` 中 kb/web 的 `origin` 仍分开。
 
-#### 4.4.5 一期占位【一期已完成】
+#### 4.4.5 二期实现【已完成】
 
-`src/graph/nodes/incident.py` 一期即提交模块骨架：导出 `build_incident_subgraph()`。主图 `incident` 边一期指向该函数的 **passthrough**（转 rewrite→rag→compose_kb，且 `await_web_confirm` 强制 false）。二期替换为完整 4.4.2，不改 API。
+`src/graph/nodes/incident.py` 的 `build_incident_subgraph()` 直接编译完整并行图。原一期 passthrough 已删除，主图仍只依赖该稳定导出，不经过 manual gate 或联网确认。
 
 #### 4.4.6 交互协议（实现契约）
 
@@ -325,15 +321,16 @@ rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等，带 s
 
 ##### 进入条件
 
-主图 `route` 已写入 `intent="incident"`，并带上本会话 `scope`。子图入口只读：`session_id`、`raw_input`、`messages`、`scope`、`intent`。禁止在子图内改 `intent`。
+主图 `route` 已写入 `intent="incident"` 和本轮 `effective_vehicle`。子图入口只读：`session_id`、`raw_input`、`messages`、`effective_vehicle`、`intent`。禁止在子图内改 `intent`。无 `effective_vehicle` 时先由 `clarify_incident` 澄清车型，再进入取证。
 
 ##### 角色 I/O
 
 | 步骤 | 节点 | 读 | 写 | 禁止 |
 |---|---|---|---|---|
-| 1 | rewrite_incident | raw_input, messages, scope | incident_brief, rewrite_query | 调知识库/搜索；写 rag/web/verdict |
-| 2a | rag_expert | incident_brief, rewrite_query, scope | rag_result | 读/写 web_result；猜召回 |
-| 2b | web_scout | incident_brief, scope | web_result | 读/写 rag_result；把网页写成手册 |
+| 0 | clarify_incident | raw_input, effective_vehicle | await_clarify, clarify_options | 按检索分数自动选车；调知识库生成 |
+| 1 | rewrite_incident | raw_input, messages | incident_brief, rewrite_query | 调知识库/搜索；写 rag/web/verdict |
+| 2a | rag_expert | incident_brief, rewrite_query, effective_vehicle | rag_result | 读/写 web_result；猜召回 |
+| 2b | web_scout | incident_brief, effective_vehicle | web_result | 读/写 rag_result；把网页写成手册 |
 | 3 | safety_judge | incident_brief, rag_result, web_result | safety_verdict | 改写 rag/web 原文；直接写 answer |
 | 4 | compose_incident | 上三者 + verdict | answer, sources；await_web_confirm=false | 自己计算 level；调工具 |
 
@@ -346,12 +343,11 @@ rewrite_incident          # 抽出症状：灯色/闪烁/异响位置等，带 s
   "flashing": bool | None,
   "location": str | None,
   "can_drive_asked": bool,
-  "user_severity": "smoke" | "cannot_drive" | "strong_odor" | None,
-  "scope": {brand, model, year, doc_types}
+  "user_severity": "smoke" | "cannot_drive" | "strong_odor" | None
 }
 ```
 
-`rag_result` / `web_result` / `safety_verdict` 见 3.2 与 4.4.3。incident 路径的 `web_result.query` 必须由 brief.symptom + scope 拼出，禁止复用 HITL 的 `pending_web`。
+`rag_result` / `web_result` / `safety_verdict` 见 3.2 与 4.4.3。incident 路径的 `web_result.query` 必须由真实症状 + effective_vehicle 拼出，禁止复用 HITL 的 `pending_web`。安全收紧只扫描网页 title/snippet，不扫描 query 本身。
 
 ##### 并行与汇合
 
@@ -401,14 +397,12 @@ LangGraph 用并行边实现，不用 Send 动态派发（本期角色固定为 
 | pending_web | incident 不读不写 |
 | research / Deep Agents | 本子图不引用；一～三期不存在 `research.py` |
 | 主控 | 无独立 LLM 节点；coordinator 职责拆在 rewrite_incident + compose_incident |
-| 其它车型 | rag_expert 与 web_scout 使用同一 `incident_brief.scope` |
+| 其它车型 | rag_expert 与 web_scout 使用同一 `effective_vehicle` |
 
 ##### API 稳定点
 
-- 导出：`build_incident_subgraph()`，返回已 compile 的子图，作为主图 `incident` 节点。
-- 一期实现：passthrough（rewrite→rag→compose_kb + 强制无 HITL）。
-- 二期连线已写在同文件 `build_incident_subgraph_full()`；切换时只改 `build_incident_subgraph` 内部，主图与 HTTP 不改。
-- 四角色节点函数一期即可落在 `incident.py` / `safety.py`，供二期连线，不另做空包装器目录。
+- 导出：`build_incident_subgraph()`，返回已 compile 的完整并行子图，作为主图 `incident` 节点。
+- 节点位于 `incident.py` / `safety.py`；compose_incident 不调用 LLM，操作指令由 level 直接映射。
 
 ### 4.5 research 子图（第四期，Deep Agents）
 
@@ -435,19 +429,20 @@ rewrite → rag → gate_research
 
 | 节点 | 输入 | 输出 | 说明 |
 |---|---|---|---|
-| route | raw_input, messages | intent, scope 增量 | 结构化枚举；须能识别 incident |
-| rewrite | messages, scope | rewrite_query | 消解指代；不把车型只拼进口语 |
-| clarify | scope, rewrite_query（二期） | await_clarify, clarify_options, scope | 纯规则不调 LLM；探测 `/retrieve` 判定歧义，见 4.3 |
-| rewrite_incident | raw_input, messages, scope | incident_brief, rewrite_query | 抽症状；不调工具 |
-| rag | rewrite_query, scope | rag_result | HTTP `/ask` |
+| route | raw_input, vehicle_memory | intent, vehicle_memory, effective_vehicle, explicit_vehicle | incident 规则前置，其余由 LLM 分类并提取车辆主体；显式库内单一车型覆盖已有记忆 |
+| rewrite | messages, vehicle_memory | rewrite_query, effective_vehicle | 消解指代后重新计算本轮车型 |
+| clarify_probe | effective_vehicle, rewrite_query | await_clarify, clarify_options, effective_vehicle | 纯规则；只调用一次 `/retrieve` |
+| clarify_interrupt | clarify_options | vehicle_memory, effective_vehicle | 独立 HITL 节点，原 run_id resume |
+| rewrite_incident | raw_input, messages | incident_brief, rewrite_query | 抽症状；不调工具 |
+| rag | rewrite_query, effective_vehicle | rag_result | HTTP `/ask` + required_doc_types |
 | gate | rag_result | pending_web, await_web_confirm | 纯规则，不调 LLM；intent=incident 时跳过 |
 | web | pending_web 或 rewrite_query | web_result | DuckDuckGo |
 | compose_* | 对应 result | answer, sources（origin=kb\|web） | 见 4.3 / 4.4.4 |
 | session | raw_input | answer | 列表操作的自然语言回执可选；删除走 API 为主 |
 | chat | messages | answer | 不调工具 |
 | respond | answer | messages 追加 | 若 await_web_confirm 则 interrupt |
-| rag_expert | rewrite_query, scope | rag_result | 仅 incident |
-| web_scout | 症状 + scope | web_result | 仅 incident |
+| rag_expert | rewrite_query, effective_vehicle | rag_result | 仅 incident |
+| web_scout | 症状 + effective_vehicle | web_result | 仅 incident |
 | safety_judge | rag_result, web_result | safety_verdict | 规则对账 + 有限抽取 |
 | compose_incident | 上三者 | answer, sources | 四段结构 |
 | deep_agents | rewrite_query, scope, rag_result（只读） | web_result / research_result | 仅四期 research |
@@ -457,10 +452,10 @@ rewrite → rag → gate_research
 
 详细契约见 [stop-task-design.md](./stop-task-design.md)，实现要点：
 
-- `api/run_manager.py` 以 session 为粒度保存当前或最近一次 `RunRecord`，状态为 running、stopping、awaiting_web_confirm、completed、stopped、failed。
+- `api/run_manager.py` 以 session 为粒度保存当前或最近一次 `RunRecord`，状态为 running、stopping、awaiting_web_confirm、awaiting_clarify、completed、stopped、failed。
 - 每轮由独立 asyncio.Task 覆盖 `graph.ainvoke`、HITL 续跑、assistant 落库和响应构造；`/chat` 通过 shield 等待，浏览器断连不等于停止。
 - stop 只 cancel 一次，并等待 worker 将 stopped baseline 通过 `as_node="finish"` 写入 checkpoint；只有 next 和 interrupt 均为空才返回 stopped。
-- LLM、RAG HTTP 和全部 IO 节点异步化；car-rag 检索与 ddgs 通过有界 to_thread 执行，迟到结果不写 checkpoint。
+- LLM、RAG HTTP 和全部 IO 节点异步化；car-rag 检索通过有界 to_thread 执行，Tavily 搜索原生异步，迟到结果不写 checkpoint。
 - `/chat`、`/chat/stop`、GET session 共用 session 级恢复临界区；可重建 HITL 记录，或将进程异常遗留的 pending checkpoint 恢复为 stopped。
 - 删除会话和服务关闭均先等待活跃 worker 收口；运行注册表为单进程内存状态，不引入独立任务数据库。
 
@@ -481,15 +476,18 @@ LangGraph 托管。业务代码不直接改表。按 `thread_id` 恢复 `message
 | id | TEXT PK | 等于 thread_id |
 | user_id | TEXT | 一期可用固定默认用户 |
 | title | TEXT | 首条用户问题截断 |
-| scope_json | TEXT | 会话级默认 scope |
 | created_at | TEXT | ISO8601 |
 | updated_at | TEXT | ISO8601 |
 
 删除：先删 checkpoint 中该 thread，再删本行。
 
-### 5.3 长期记忆
+### 5.3 车型记忆
 
-一期仅 `sessions.scope_json`。不另建 profile 表。
+`vehicle_memory` 随 AgentState 存入 graph.sqlite，跨轮恢复；`effective_vehicle` 每轮重算。不另建 profile 表，sessions.sqlite 只保存列表元数据。
+
+车型与品牌识别共用 `VEHICLE_CATALOG`：别名统一归一化后匹配，长别名优先，数字别名检查相邻数字边界；年款仍由单一正则提取。
+
+库内车型由目录精确匹配；库外车辆主体由 LLM 提取（incident 规则命中时单独调用），是否库内由代码做目录成员判断，不用黑名单正则。库外车型只写入 `explicit_vehicle` 和本轮 `effective_vehicle`，不覆盖 `vehicle_memory`。
 
 ---
 
@@ -506,19 +504,19 @@ Base URL：`http://127.0.0.1:8081`
   "session_id": "string",
   "run_id": "string",
   "message": "string | null",
-  "web_confirm": "boolean | null"
+  "web_confirm": "boolean | null",
+  "clarify_answer": "string | null"
 }
 ```
 
 规则：
 
 - `session_id`、`run_id` 均为前端生成的必填 UUID；新会话首问也先确定 session_id。
-- 正常提问：`message` 必填，`web_confirm` 空；每次使用新 run_id。
+- 正常提问：`message` 必填，`web_confirm/clarify_answer` 为空；每次使用新 run_id。
 - 确认联网：复用暂停时的 `session_id/run_id`，`web_confirm` 必填，`message` 可空；内部 `Command.resume`。
-- 非等待确认时传 `web_confirm` → 400。
-- 等待车型澄清（二期）：`await_clarify=true` 时 `message` 即车型选择（如「领克03」），
-  内部 `Command.resume` 回 clarify 写入 scope 后续原流程，不重新 route（FR-CLR-03）；
-  message 非车型内容则视为新问题，清空 `await_clarify` 重新 route（见 11 节风险表）。
+- 非等待联网确认时传 `web_confirm` → 400。
+- 等待车型澄清：复用原 run_id，`clarify_answer` 为封闭选项之一，其他字段为空；RunManager 映射成 Vehicle 后 resume 到 clarify_interrupt，不重新 route 或 probe。
+- `web_confirm` 与 `clarify_answer` 必须且只能提供一个；暂停时发送新 message 返回 409，不自动取消旧 run。
 
 响应：
 
@@ -526,7 +524,7 @@ Base URL：`http://127.0.0.1:8081`
 {
   "session_id": "string",
   "run_id": "string",
-  "status": "completed | awaiting_web_confirm | stopped",
+  "status": "completed | awaiting_web_confirm | awaiting_clarify | stopped",
   "title": "string",
   "intent": "string",
   "answer": "string",
@@ -541,13 +539,15 @@ Base URL：`http://127.0.0.1:8081`
     }
   ],
   "await_web_confirm": false,
+  "await_clarify": false,
+  "clarify_options": [],
   "pending_web": []
 }
 ```
 
 ### 6.2 POST /chat/stop
 
-请求：`{session_id, run_id}`。running/stopping 时等待 worker 取消和 checkpoint 恢复；awaiting_web_confirm 时直接清除 interrupt；重复停止不重复 cancel。
+请求：`{session_id, run_id}`。running/stopping 时等待 worker 取消和 checkpoint 恢复；awaiting_web_confirm/awaiting_clarify 时直接清除 interrupt；重复停止不重复 cancel。
 
 成功响应：`{session_id, run_id, status: "stopped | completed"}`。run_id 不匹配返回 409，未找到运行记录返回 404，清理失败返回错误且不得伪报 stopped。
 
@@ -557,9 +557,9 @@ Base URL：`http://127.0.0.1:8081`
 
 ### 6.4 GET /sessions/{id}
 
-`{id, title, messages[], run_id, run_status, await_web_confirm}`
+`{id, title, messages[], vehicle_memory, run_id, run_status, await_web_confirm, await_clarify, clarify_options, pending_web, pending_answer, pending_sources}`
 
-`messages` 和真实 interrupt 从 checkpoint 读取；run_status 还包含 running/stopping/completed/stopped/failed/idle。不存在 404。
+`messages` 和真实 interrupt 从 checkpoint 读取；pending_* 用于刷新后重绘暂停答案与出处。run_status 还包含 running/stopping/completed/stopped/failed/idle。不存在 404。
 
 ### 6.5 DELETE /sessions/{id}
 
@@ -647,7 +647,7 @@ car-agent/
       gate.py
       web.py
       compose.py
-      incident.py          # 一期骨架 + passthrough；二期填满 4.4
+      incident.py          # 并行取证 + 安全对账 + 确定性四段回复
       research.py          # 第四期才添加，勿在一～三期建空文件
     tools/rag_client.py
     tools/web_search.py
@@ -660,7 +660,7 @@ car-agent/
   .env.example
 ```
 
-依赖：`langgraph`、`langgraph-checkpoint-sqlite`、`aiosqlite`、OpenAI 异步兼容客户端、`fastapi`、`uvicorn`、`httpx`、`ddgs`。
+依赖：`langgraph`、`langgraph-checkpoint-sqlite`、`aiosqlite`、OpenAI 异步兼容客户端、`fastapi`、`uvicorn`、`httpx`、`tavily-python`。
 
 环境变量：
 
@@ -689,13 +689,13 @@ car-agent/
 - 静态前端。
 - 无默认车型（FR-MEM-02）：scope 空时全库检索作答（FR-CLR-06），二期起由 clarify 接管。
 
-### 10.2 第二期交付物
+### 10.2 第二期交付物【已实现】
 
-- 完整 incident 子图：并行 rag_expert / web_scout → safety_judge 规则对账 → compose_incident。
-- clarify 节点 + `POST /retrieve` 探测接线：落地 FR-CLR-01～05 与 UC-17～19（见 4.3 / 3.4）。
-- rag_client 改为单次 `/ask` + coverage；删除一期 sources 无 `brand/model` 的整问级过渡判定。
-- Skill 若仍未动态加载，可保持 import。
-- 不接 LangSmith、不接 Deep Agents。
+- 完整 incident 子图：并行 rag_expert / web_scout → safety_judge 规则对账 → 确定性 compose_incident。
+- clarify_probe + clarify_interrupt + `/retrieve`：封闭式车型选择、原 run_id 续跑、刷新和停止恢复。
+- vehicle_memory / effective_vehicle 分层记忆；`/ask` 结构化 vehicle + required_doc_types。
+- 主体级 coverage、compose_partial 和 pending_web 仅缺失侧联网；一期整问级猜测已删除。
+- 未接 LangSmith、Deep Agents。
 
 ### 10.3 第三期交付物（LangSmith）
 
@@ -732,18 +732,18 @@ car-agent/
 
 | 项 | 处理 |
 |---|---|
-| 主体抽取错误导致该搜没搜 | 过渡期可接受；coverage 落地后消除 |
-| interrupt 后用户发新问题而非确认 | awaiting_web_confirm 时返回 HTTP 409；用户须先选择是否联网或停止本轮，不自动取消旧 run |
+| 主体抽取错误导致该搜没搜 | RAG 分组覆盖 + required_doc_types 判定；Agent 不做第二套主体猜测 |
+| interrupt 后用户发新问题而非确认 | awaiting_web_confirm/awaiting_clarify 均返回 HTTP 409；须先确认或停止本轮，不自动取消旧 run |
 | car-rag 超时 | /chat 503，不降级为自动联网 |
 | 搜索质量差 | 不保证正确，只保证标注（SPEC A-04） |
-| 裁决被模型改松 | 等级比较写在代码里，LLM 只抽取手册线索 |
-| 一期 passthrough 被误当成已交付协同 | SPEC 10.1：不承诺 UC-10/11；intent 仍记 incident |
+| 裁决被模型改松 | 手册映射、等级比较和最终操作指令均在代码中，compose 不调用 LLM |
+| 异常协同退化为普通问答 | 主图 incident 直接挂完整并行子图，无 passthrough、gate 或 HITL |
 | 追踪失败拖垮问答 | tracing 异常吞掉，不向用户抛错（NFR-07） |
 | 过早接 LangSmith | 一、二期节点未稳，trace 无意义；固定第三期 |
 | 用 Deep Agents 当主图 | 违反确定性 HITL 与安全对账；只挂 research 边 |
 | 一～三期预留 deepagents 空包装 | SPEC FR-RSH-08：四期一次性加 |
 | clarify 追问过于频繁打扰用户 | 阈值（`CLARIFY_SCORE_GAP`/`CLARIFY_CONF`）写在代码常量，上线后按真实查询调参；宁可少问（FR-CLR-05） |
-| interrupt(clarify) 后用户发新问题而非选车型 | 同 web_confirm 规则：`await_clarify` 且 message 非空且非车型选择 → 视为新问题，清空 `await_clarify` 重新 route |
+| interrupt(clarify) 后用户发新问题而非选车型 | 与 web_confirm 一致返回 409；只有 clarify_answer 或停止可结束暂停，不静默改路由 |
 
 ---
 
@@ -766,12 +766,12 @@ car-agent/
 |---|---|
 | intent | route |
 | await_web_confirm, pending_web | gate / compose_partial |
-| await_clarify, clarify_options | clarify（二期） |
+| await_clarify, clarify_options | clarify_probe / clarify_interrupt |
 | rag 是否调用、coverage.found/missing | rag |
 | web 是否调用、结果条数 | web / web_scout |
 | safety_verdict.level | safety_judge |
 
-节点名与图上名称一致：`route`、`rewrite`、`rag`、`gate`、`web`、`compose_kb`、`compose_partial`、`compose_mixed`、`rag_expert`、`web_scout`、`safety_judge`、`compose_incident`。
+节点名与图上名称一致：`route`、`rewrite`、`clarify_probe`、`clarify_interrupt`、`rag`、`gate`、`web`、`compose_kb`、`compose_partial`、`compose_mixed`、`rag_expert`、`web_scout`、`safety_judge`、`compose_incident`。
 
 ### 12.3 开关与失败
 

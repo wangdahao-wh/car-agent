@@ -4,6 +4,7 @@ aiosqlite
 fastapi
 uvicorn[standard]
 httpx
-ddgs
+tavily-python
 python-dotenv
 openai
+langsmith

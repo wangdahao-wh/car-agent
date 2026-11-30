@@ -132,7 +132,7 @@
 
   .message { max-width: 780px; margin: 0 auto 20px; }
 
-  .message.user { display: flex; justify-content: flex-end; }
+  .message.user { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
   .message.user .bubble {
     background: var(--accent);
     color: #fff;
@@ -142,6 +142,18 @@
     white-space: pre-wrap;
     word-break: break-word;
   }
+
+  .copy-user {
+    flex-shrink: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 4px 6px;
+    opacity: 0.45;
+  }
+  .message.user:hover .copy-user, .copy-user:focus { opacity: 1; }
 
   .message.assistant .bubble {
     background: var(--bg-panel);
@@ -205,7 +217,7 @@
     font-size: 14px;
   }
   .confirm-bar .q { color: var(--text); margin-bottom: 10px; }
-  .confirm-bar .btns { display: flex; gap: 8px; }
+  .confirm-bar .btns { display: flex; gap: 8px; flex-wrap: wrap; }
   .confirm-bar button {
     padding: 7px 16px;
     border-radius: 6px;
@@ -306,6 +318,10 @@
         <button id="confirmNo">不用</button>
       </div>
     </div>
+    <div class="confirm-bar" id="clarifyBar" style="display:none;">
+      <div class="q">请选择要咨询的车型：</div>
+      <div class="btns" id="clarifyOptions"></div>
+    </div>
     <div class="composer">
       <div class="input-row">
         <textarea id="input" rows="1" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
@@ -331,6 +347,8 @@ const confirmBar    = document.getElementById('confirmBar');
 const confirmText   = document.getElementById('confirmText');
 const confirmYes    = document.getElementById('confirmYes');
 const confirmNo     = document.getElementById('confirmNo');
+const clarifyBar    = document.getElementById('clarifyBar');
+const clarifyOptionsEl = document.getElementById('clarifyOptions');
 
 // 新会话在首次发送前生成 session_id，每次新提问生成新的 run_id
 let currentSessionId = crypto.randomUUID();
@@ -338,6 +356,9 @@ let currentRunId = null;
 let currentRunStatus = 'idle';
 let chatAbortController = null;
 let pollTimer = null;
+let clarifyOptions = [];
+let pendingWeb = [];
+let pendingAnswer = '';
 
 init();
 
@@ -419,6 +440,9 @@ function newChat() {
   currentSessionId = crypto.randomUUID();
   currentRunId = null;
   currentRunStatus = 'idle';
+  setClarifyOptions([]);
+  pendingWeb = [];
+  pendingAnswer = '';
   chatHeaderEl.textContent = '新会话';
   messagesEl.innerHTML = '';
   updateControls();
@@ -432,6 +456,9 @@ async function selectSession(id) {
   currentSessionId = id;
   currentRunId = null;
   currentRunStatus = 'idle';
+  setClarifyOptions([]);
+  pendingWeb = [];
+  pendingAnswer = '';
   messagesEl.innerHTML = '';
   updateControls();
 
@@ -487,9 +514,26 @@ function renderMessages(messages) {
 function appendUserMessage(text) {
   const wrap = document.createElement('div');
   wrap.className = 'message user';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'copy-user';
+  copyBtn.textContent = '复制';
+  copyBtn.title = '复制用户输入';
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      copyBtn.textContent = '已复制';
+    } catch (e) {
+      copyBtn.textContent = '复制失败';
+    }
+    setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+  });
+
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
   bubble.textContent = text;
+  wrap.appendChild(copyBtn);
   wrap.appendChild(bubble);
   messagesEl.appendChild(wrap);
   scrollBottom();
@@ -538,19 +582,43 @@ function isCurrent(sessionId, runId = null) {
   return currentSessionId === sessionId && (runId === null || currentRunId === runId);
 }
 
+function vehicleLabel(vehicle) {
+  return [vehicle.year ? `${vehicle.year}款` : '', vehicle.brand, vehicle.model]
+    .filter(Boolean).join(' ');
+}
+
+function setClarifyOptions(options) {
+  clarifyOptions = options || [];
+  clarifyOptionsEl.innerHTML = '';
+  for (const vehicle of clarifyOptions) {
+    const label = vehicleLabel(vehicle);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', () => sendMessage(null, label));
+    clarifyOptionsEl.appendChild(button);
+  }
+}
+
 function updateControls() {
-  const active = ['running', 'stopping', 'awaiting_web_confirm'].includes(currentRunStatus);
+  const active = ['running', 'stopping', 'awaiting_web_confirm', 'awaiting_clarify'].includes(currentRunStatus);
   const stopping = currentRunStatus === 'stopping';
-  const awaiting = currentRunStatus === 'awaiting_web_confirm';
+  const awaitingWeb = currentRunStatus === 'awaiting_web_confirm';
+  const awaitingClarify = currentRunStatus === 'awaiting_clarify';
 
   sendBtn.disabled = active;
   stopBtn.style.display = active ? 'block' : 'none';
   stopBtn.disabled = stopping;
-  stopBtn.textContent = stopping ? '停止中' : (awaiting ? '停止本轮' : '停止');
-  confirmBar.style.display = awaiting ? 'block' : 'none';
-  confirmText.textContent = '知识库未覆盖该问题。是否联网搜索补齐？';
-  confirmYes.disabled = !awaiting;
-  confirmNo.disabled = !awaiting;
+  stopBtn.textContent = stopping ? '停止中' : (active ? '停止本轮' : '停止');
+  confirmBar.style.display = awaitingWeb ? 'block' : 'none';
+  const missing = pendingWeb.map(vehicleLabel).join('、');
+  confirmText.textContent = missing
+    ? `知识库缺少 ${missing} 的内容。是否只联网搜索缺失部分？`
+    : '知识库未覆盖该问题。是否联网搜索补齐？';
+  confirmYes.disabled = !awaitingWeb;
+  confirmNo.disabled = !awaitingWeb;
+  clarifyBar.style.display = awaitingClarify ? 'block' : 'none';
+  clarifyOptionsEl.querySelectorAll('button').forEach(button => { button.disabled = !awaitingClarify; });
 }
 
 function clearPolling() {
@@ -562,7 +630,13 @@ function applySessionData(data) {
   chatHeaderEl.textContent = data.title || '会话';
   currentRunId = data.run_id || null;
   currentRunStatus = data.run_status || 'idle';
+  pendingWeb = data.pending_web || [];
+  pendingAnswer = data.pending_answer || '';
+  setClarifyOptions(data.clarify_options || []);
   renderMessages(data.messages || []);
+  if (['awaiting_web_confirm', 'awaiting_clarify'].includes(currentRunStatus) && pendingAnswer) {
+    appendAssistantMessage(pendingAnswer, data.pending_sources || []);
+  }
   updateControls();
   schedulePolling();
 }
@@ -604,24 +678,38 @@ async function responseError(resp) {
 }
 
 /* ---------- 发送与停止 ---------- */
-async function sendMessage(webConfirm) {
+async function sendMessage(webConfirm, clarifyAnswer = null) {
   const message = inputEl.value.trim();
-  if (webConfirm === null) {
-    if (!message || ['running', 'stopping', 'awaiting_web_confirm'].includes(currentRunStatus)) return;
-  } else if (currentRunStatus !== 'awaiting_web_confirm') return;
+  const isNew = webConfirm === null && clarifyAnswer === null;
+  const active = ['running', 'stopping', 'awaiting_web_confirm', 'awaiting_clarify'];
+  if (isNew) {
+    if (!message || active.includes(currentRunStatus)) return;
+  } else if (webConfirm !== null && currentRunStatus !== 'awaiting_web_confirm') {
+    return;
+  } else if (clarifyAnswer !== null && currentRunStatus !== 'awaiting_clarify') {
+    return;
+  }
 
   clearPolling();
   const sessionId = currentSessionId;
-  const runId = webConfirm === null ? crypto.randomUUID() : currentRunId;
+  const runId = isNew ? crypto.randomUUID() : currentRunId;
+  const previousPendingAnswer = pendingAnswer;
   currentRunId = runId;
   currentRunStatus = 'running';
+  if (isNew) {
+    pendingWeb = [];
+    pendingAnswer = '';
+    setClarifyOptions([]);
+  }
   messagesEl.querySelectorAll('.run-notice').forEach(el => el.remove());
   updateControls();
 
-  if (webConfirm === null) {
+  if (isNew) {
     appendUserMessage(message);
     inputEl.value = '';
     autoResize();
+  } else if (clarifyAnswer !== null) {
+    appendUserMessage(clarifyAnswer);
   }
 
   const controller = new AbortController();
@@ -634,8 +722,9 @@ async function sendMessage(webConfirm) {
       body: JSON.stringify({
         session_id: sessionId,
         run_id: runId,
-        message: webConfirm === null ? message : null,
+        message: isNew ? message : null,
         web_confirm: webConfirm,
+        clarify_answer: clarifyAnswer,
       }),
       signal: controller.signal,
     });
@@ -648,8 +737,15 @@ async function sendMessage(webConfirm) {
     } else {
       currentRunId = data.run_id;
       currentRunStatus = data.status;
+      pendingWeb = data.pending_web || [];
+      pendingAnswer = data.answer || '';
+      setClarifyOptions(data.clarify_options || []);
       chatHeaderEl.textContent = data.title || chatHeaderEl.textContent;
-      appendAssistantMessage(data.answer || '', data.sources || []);
+      const duplicateRefusal = webConfirm === false && data.answer === previousPendingAnswer;
+      if (data.answer && !duplicateRefusal) {
+        appendAssistantMessage(data.answer, data.sources || []);
+      }
+      if (data.status === 'completed') pendingAnswer = '';
       updateControls();
       loadSessions();
     }
@@ -669,7 +765,7 @@ async function sendMessage(webConfirm) {
 }
 
 async function stopCurrentRun() {
-  if (!currentRunId || !['running', 'awaiting_web_confirm'].includes(currentRunStatus)) return;
+  if (!currentRunId || !['running', 'awaiting_web_confirm', 'awaiting_clarify'].includes(currentRunStatus)) return;
 
   const sessionId = currentSessionId;
   const runId = currentRunId;

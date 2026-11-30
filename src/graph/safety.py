@@ -54,6 +54,16 @@ _CONTINUE_PATTERNS = (
     "允许继续",
 )
 
+# 生成答案明确声明未覆盖时，视为手册无命中；避免无关来源里的「可以继续行驶」被判为可继续。
+_UNKNOWN_PATTERNS = (
+    "无法确定",
+    "无法判断",
+    "没有关于",
+    "未提及",
+    "资料中没有",
+    "未找到相关",
+)
+
 # 网络收紧：官方通告级立即停驶 vs 召回/通病
 _WEB_STOP_PATTERNS = (
     "立即停驶",
@@ -97,6 +107,9 @@ def extract_manual_level(rag_result: RagResult | dict | None) -> ManualLevel:
         return "unknown"
     if _contains_any(text, _STOP_PATTERNS):
         return "stop_now"
+    # 答案明确未覆盖时，不被无关来源中的检查或可继续行驶表述误导。
+    if _contains_any(rag_result.get("answer") or "", _UNKNOWN_PATTERNS):
+        return "unknown"
     if _contains_any(text, _CHECK_PATTERNS):
         return "check_soon"
     if _contains_any(text, _CONTINUE_PATTERNS):
@@ -110,12 +123,9 @@ def _web_corpus(web_result: WebResult | dict | None) -> str:
         return ""
     items = web_result.get("items") or []
     return _join_texts(
-        [web_result.get("query") or ""]
-        + [
-            _join_texts([it.get("title"), it.get("snippet")])
-            for it in items
-            if isinstance(it, dict)
-        ]
+        _join_texts([it.get("title"), it.get("snippet")])
+        for it in items
+        if isinstance(it, dict)
     )
 
 

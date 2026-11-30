@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -29,6 +30,8 @@ run_manager: RunManager | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global graph, run_manager
+    if not os.getenv("TAVILY_API_KEY"):
+        raise RuntimeError("缺少 TAVILY_API_KEY：联网搜索依赖 Tavily，请在 .env 中配置")
     sessions.init_db()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     async with AsyncSqliteSaver.from_conn_string(str(DATA_DIR / "graph.sqlite")) as saver:
@@ -54,6 +57,7 @@ class ChatRequest(BaseModel):
     run_id: str = Field(..., min_length=1, max_length=64)
     message: str | None = None
     web_confirm: bool | None = None
+    clarify_answer: str | None = Field(default=None, max_length=100)
 
 
 class StopChatRequest(BaseModel):
@@ -70,8 +74,13 @@ def _manager() -> RunManager:
 @app.post("/chat")
 async def chat(req: ChatRequest) -> dict:
     manager = _manager()
-    if req.web_confirm is not None:
-        record = await manager.resume(req.session_id, req.run_id, req.web_confirm)
+    if req.web_confirm is not None or req.clarify_answer is not None:
+        record = await manager.resume(
+            req.session_id,
+            req.run_id,
+            web_confirm=req.web_confirm,
+            clarify_answer=req.clarify_answer,
+        )
     else:
         message = (req.message or "").strip()
         if not message:
