@@ -19,6 +19,7 @@ load_dotenv(ROOT / ".env")
 from src.api.run_manager import RunManager
 from src.graph.graph import build_graph
 from src.memory import sessions
+from src.tools import rag_mcp
 
 STATIC_DIR = ROOT / "static"
 DATA_DIR = ROOT / "data"
@@ -32,6 +33,10 @@ async def lifespan(app: FastAPI):
     global graph, run_manager
     if not os.getenv("TAVILY_API_KEY"):
         raise RuntimeError("缺少 TAVILY_API_KEY：联网搜索依赖 Tavily，请在 .env 中配置")
+
+    # car-rag 未启动或 MCP 契约不完整时，Agent 启动直接失败
+    await rag_mcp.connect()
+
     sessions.init_db()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     async with AsyncSqliteSaver.from_conn_string(str(DATA_DIR / "graph.sqlite")) as saver:
@@ -41,6 +46,7 @@ async def lifespan(app: FastAPI):
             yield
         finally:
             await run_manager.shutdown()
+            await rag_mcp.close()
             run_manager = None
             graph = None
 
