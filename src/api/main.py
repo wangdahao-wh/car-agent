@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,9 +21,12 @@ from src.api.run_manager import RunManager
 from src.graph.graph import build_graph
 from src.memory import sessions
 from src.tools import rag_mcp
+from src.api.errors import register_error_handlers
+from src.logging_setup import RequestIDMiddleware, setup_logging
 
 STATIC_DIR = ROOT / "static"
 DATA_DIR = ROOT / "data"
+logger = logging.getLogger(__name__)
 
 graph = None
 run_manager: RunManager | None = None
@@ -34,8 +38,11 @@ async def lifespan(app: FastAPI):
     if not os.getenv("TAVILY_API_KEY"):
         raise RuntimeError("缺少 TAVILY_API_KEY：联网搜索依赖 Tavily，请在 .env 中配置")
 
-    # car-rag 未启动或 MCP 契约不完整时，Agent 启动直接失败
-    await rag_mcp.connect()
+    # 启动容错：car-rag 暂不可用时不阻断 Agent 启动；首个请求会懒重连
+    try:
+        await rag_mcp.connect()
+    except rag_mcp.McpUnavailable as exc:
+        logger.warning("car-rag 暂不可用，启动继续（请求时自动重连）: %s", exc)
 
     sessions.init_db()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -56,6 +63,10 @@ app = FastAPI(
     version="1.0",
     lifespan=lifespan,
 )
+
+register_error_handlers(app)
+setup_logging()
+app.add_middleware(RequestIDMiddleware)
 
 
 class ChatRequest(BaseModel):
@@ -118,10 +129,11 @@ async def delete_session(session_id: str) -> None:
 
 
 @app.get("/health")
-def health() -> dict:
+async def health() -> dict:
     from src.tools import rag_client
 
-    return {"status": "ok", "rag": "ok" if rag_client.health() else "down"}
+    ok = await rag_client.health()
+    return {"status": "ok", "rag": "ok" if ok else "down"}
 
 
 app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

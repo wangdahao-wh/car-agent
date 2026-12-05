@@ -154,6 +154,19 @@ def strip_vehicle_terms(text: str) -> str:
     return " ".join(remaining.split())
 
 
+# 对比查询关键词：用于识别隐含对比场景
+_COMPARISON_TERMS: tuple[str, ...] = (
+    "对比", "比较", "相比", "怎么比", "哪个好", "区别", "差别",
+    "和", "跟", "与", "vs", "VS",
+)
+
+
+def is_comparison_query(text: str) -> bool:
+    """检测是否为对比查询：包含对比词且可能涉及多车型。"""
+    # 只检查是否包含对比关键词
+    return any(term in text for term in _COMPARISON_TERMS)
+
+
 def is_incident(text: str) -> bool:
     """明确安全症状前置命中，未命中时由主路由交给 LLM 判断。"""
     return any(term in text for term in _INCIDENT_TERMS)

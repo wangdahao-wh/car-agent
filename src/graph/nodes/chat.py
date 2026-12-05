@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from src.graph.state import AgentState
 from src.llm import chat_completion
-
-_SYSTEM = "你是 BMW 车主助手，语气友好简洁。问候与闲聊直接回应，不涉及手册知识。"
+from src.prompts import CHAT_SYSTEM
 
 
 async def chat(state: AgentState) -> dict:
@@ -16,7 +15,7 @@ async def chat(state: AgentState) -> dict:
         if isinstance(m, dict) and m.get("content")
     ]
     answer = await chat_completion(
-        [{"role": "system", "content": _SYSTEM}] + history,
+        [{"role": "system", "content": CHAT_SYSTEM}] + history,
         temperature=0.7,
     )
     return {"answer": answer, "sources": [], "await_web_confirm": False}

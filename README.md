@@ -25,7 +25,7 @@ car-agent :8081
       |-- incident：车型澄清 -> 手册与网络并行取证 -> 安全裁决
       |-- search / chat / session
       |
-      +--> car-rag :8000：检索、生成、主体级 coverage
+      +--> car-rag :8000（MCP）：检索、生成、主体级 coverage
       +--> DeepSeek：意图分类、问题改写和文本生成
       +--> Tavily：网络搜索
       +--> SQLite：会话元数据与 LangGraph checkpoint
@@ -52,7 +52,9 @@ cp .env.example .env
 
 ```dotenv
 AGENT_PORT=8081
-RAG_URL=http://127.0.0.1:8000
+RAG_MCP_URL=http://127.0.0.1:8000/mcp/
+RAG_MCP_TOKEN=与 car-rag MCP_TOKENS 对应的 token（未开鉴权可留空）
+TAVILY_API_KEY=联网搜索 Key
 DEEPSEEK_API_KEY=你的 DeepSeek API Key
 ```
 
@@ -73,10 +75,11 @@ LANGSMITH_PROJECT=car-agent
 
 ## 启动
 
-先启动 car-rag，并确认其健康检查可用：
+先启动 car-rag，并确认 `/mcp/` 可达：
 
 ```bash
-curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/health    # 存活
+curl http://127.0.0.1:8000/ready     # 就绪（模型/索引已加载）
 ```
 
 再在 car-agent 目录启动：
@@ -99,8 +102,8 @@ python -m uvicorn src.api.main:app --host 127.0.0.1 --port 8081
 ### 普通手册问答
 
 1. 根据当前输入和会话记忆确定本轮车型。
-2. 无车型时先调用 `/retrieve` 探测；多车型且区分度不足时暂停，让用户选择。
-3. 调 car-rag `/ask`，传入 `vehicle` 和 `required_doc_types`。
+2. 无车型时先调 MCP `retrieve` 工具探测；多车型且区分度不足时暂停，让用户选择。
+3. 调 MCP `ask` 工具，传入 `vehicle` 和 `required_doc_types`。
 4. `grounded=false` 或 `coverage.missing` 非空时，询问用户是否联网。
 5. 用户同意后只补充缺失内容，并区分知识库与网络来源。
 
@@ -178,16 +181,19 @@ python -m uvicorn src.api.main:app --host 127.0.0.1 --port 8081
 
 `/chat` 的主要响应字段包括 `status`、`intent`、`answer`、`sources`、`await_clarify`、`clarify_options`、`await_web_confirm` 和 `pending_web`。
 
-## car-rag 接口依赖
+## car-rag 接口依赖（MCP）
 
-car-agent 通过 `RAG_URL` 调用以下接口：
+car-agent 通过 **MCP（streamable_http）** 连接 car-rag 的 `RAG_MCP_URL`，调用以下 MCP 工具（带 `Authorization: Bearer $RAG_MCP_TOKEN`）：
 
-| 接口 | 用途 |
+| MCP 工具 | 用途 |
 |---|---|
-| `POST /ask` | 知识库问答，接收结构化车型和文档类型过滤条件 |
-| `POST /retrieve` | 只检索不生成，用于车型歧义探测 |
-| `POST /ask/stop` | 按 `run_id` 停止检索或问答 |
-| `GET /health` | 下游健康检查 |
+| `ask` | 知识库问答，接收结构化车型和文档类型过滤条件 |
+| `retrieve` | 只检索不生成，用于车型歧义探测 |
+| `stop` | 按 `run_id` 停止检索或问答 |
+| `list_vehicles` | 列出可用车型 |
+
+- 断线自动重连 + 传输失败退避重试 + 熔断；`ask` 重试靠服务端同 `run_id` 幂等 join 安全复用。
+- car-rag 不可用 → 本服务返回 **503**（不裸 500）；`/health` 用 MCP ping 真实探测下游。
 
 ## 数据与目录
 

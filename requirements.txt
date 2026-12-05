@@ -8,4 +8,5 @@ tavily-python
 python-dotenv
 openai
 langsmith
-mcp
+mcp==2.3.0
+httpx2

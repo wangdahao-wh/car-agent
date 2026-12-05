@@ -5,6 +5,7 @@ from __future__ import annotations
 from src.graph.router import vehicle_label
 from src.graph.state import AgentState
 from src.llm import chat_completion
+from src.prompts import web_search_prompt
 
 
 async def search(state: AgentState) -> dict:
@@ -30,12 +31,7 @@ async def search(state: AgentState) -> dict:
         f"- {it.get('title') or ''} {it.get('url') or ''}\n  {it.get('snippet') or ''}"
         for it in items
     )
-    prompt = f"""用户要求联网搜索。请基于以下检索结果简洁回答，内容必须来自检索结果，不得编造，并保留来源链接。
-
-用户问题：{query}
-
-【检索结果】
-{snippets}"""
+    prompt = web_search_prompt(query, snippets)
     answer = (
         await chat_completion([{"role": "user", "content": prompt}], temperature=0.3)
     ).strip()

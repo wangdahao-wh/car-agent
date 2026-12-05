@@ -18,6 +18,7 @@ from src.graph.router import (
 )
 from src.graph.state import AgentState
 from src.llm import chat_completion
+from src.prompts import compose_mixed_prompt, resolve_coref_prompt
 
 CLARIFY_SCORE_GAP = 0.05
 CLARIFY_CONF = 0.35
@@ -51,20 +52,7 @@ async def _resolve_coref(text: str, history: list, vehicle: Vehicle | None) -> s
         f"{m.get('role')}: {m.get('content')}" for m in history[-6:] if isinstance(m, dict)
     )
     current = vehicle_label(vehicle) if vehicle else "未确定"
-    prompt = f"""结合对话历史，把用户当前输入里的指代词（那个/它/这个等）替换成具体对象，输出一个自包含的问题。没有指代就原样输出。
-
-当前车辆：{current}
-指代规则：
-1. 询问车辆参数、性能、配置、使用或保养时，“它/这辆车/那个”指当前车辆。
-2. 只有上一轮明确在讲某个随车物件或部件（如三角警示牌、备胎），且本句在问该物件自身属性时，才指向该物件。
-3. 不要引入当前车辆之外的其他车型或公告型号，不要把单问拆成对比题。
-
-对话历史：
-{hist}
-
-当前输入：{text}
-
-只输出改写后的问题。"""
+    prompt = resolve_coref_prompt(text, hist, current)
     answer = await chat_completion([{"role": "user", "content": prompt}], temperature=0)
     return answer.strip()
 
@@ -81,6 +69,7 @@ async def rewrite(state: AgentState) -> dict:
     )
     # 消解指代
     resolved = await _resolve_coref(text, history, vehicle) if history else text
+
     _, effective, explicit = resolve_vehicle(
         resolved, state.get("explicit_vehicle"), vehicle
     )
@@ -296,16 +285,7 @@ async def compose_mixed(state: AgentState) -> dict:
     missing_text = "、".join(
         vehicle_label(vehicle) for vehicle in (state.get("pending_web") or [])
     )
-    prompt = f"""基于知识库答案与网络检索，回答用户问题。网络内容必须单独成段并标注「以下来自网络检索」，不得写成手册规定，不得覆盖知识库已有结论。
-网络只补充缺失主体：{missing_text or '当前问题'}。
-
-问题：{question}
-
-【知识库答案】
-{rag.get('answer') or '（无）'}
-
-【网络检索】
-{web_items or '（无）'}"""
+    prompt = compose_mixed_prompt(question, rag.get("answer") or "", web_items, missing_text)
 
     answer = (
         await chat_completion([{"role": "user", "content": prompt}], temperature=0.3)
@@ -348,7 +328,9 @@ def build_manual_subgraph():
     g.add_edge("clarify_interrupt", "rag")
     g.add_edge("rag", "gate")
     g.add_conditional_edges(
-        "gate", _route_after_gate, {"kb": "compose_kb", "partial": "compose_partial"}
+        "gate",
+        _route_after_gate,
+        {"kb": "compose_kb", "partial": "compose_partial"}
     )
     g.add_edge("compose_kb", END)
     g.add_edge("compose_partial", "await_confirm")

@@ -72,5 +72,6 @@ async def notify_stop(run_id: str) -> None:
     except rag_mcp.McpUnavailable as exc:
         logger.warning("rag mcp stop failed run_id=%s error=%s", run_id, exc)
 
-def health() -> bool:
-    return rag_mcp.connected()
+async def health() -> bool:
+    """真实存活探测（ping car-rag MCP）。"""
+    return await rag_mcp.probe()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.graph.router import is_incident, resolve_vehicle
+from src.graph.router import detect_vehicles, is_comparison_query, is_incident, resolve_vehicle
 from src.graph.state import AgentState
 from src.llm import classify_turn, extract_vehicle
 
@@ -17,9 +17,28 @@ async def route(state: AgentState) -> dict:
         mention = await extract_vehicle(text)
     else:
         intent, mention = await classify_turn(text, history)
-    memory, effective, explicit = resolve_vehicle(
-        text, mention, state.get("vehicle_memory")
+
+    # 检测隐含对比场景：包含对比词 + 只显式提了一个车型 + 有历史记忆
+    # 这种情况不更新 memory，避免"和宝马X3怎么比"污染原有记忆
+    old_memory = state.get("vehicle_memory")
+    detected = detect_vehicles(text)
+    is_implicit_comparison = (
+        is_comparison_query(text)
+        and len(detected) == 1
+        and old_memory is not None
     )
+    
+    if is_implicit_comparison:
+        # 隐含对比：保持原记忆，本轮使用检测到的车型
+        memory = old_memory
+        effective = detected[0] if detected else None
+        explicit = detected[0] if detected else None
+    else:
+        # 正常流程
+        memory, effective, explicit = resolve_vehicle(
+            text, mention, old_memory
+        )
+    
     return {
         "intent": intent,
         "vehicle_memory": memory,

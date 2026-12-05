@@ -1,0 +1,24 @@
+# car-agent 单容器编排。
+# 默认通过 host.docker.internal 访问宿主机/局域网上的 car-rag（也可改 RAG_MCP_URL 指向其它地址）。
+# 用法：cp .env.example .env（填 DEEPSEEK/TAVILY/RAG_MCP_TOKEN）后 `docker compose up -d`
+services:
+  car-agent:
+    build: .
+    image: car-agent:latest
+    env_file:
+      - .env
+    environment:
+      - AGENT_PORT=8081
+      # 默认连宿主机 car-rag；如 car-rag 也在 compose 网络内，改成 http://car-rag:8000/mcp/
+      - RAG_MCP_URL=${RAG_MCP_URL:-http://host.docker.internal:8000/mcp/}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8081:8081"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
